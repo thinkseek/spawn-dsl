@@ -1,0 +1,56 @@
+[package]
+name = "spawn-dsl"
+description = "Standalone FoldSpec, GateSpec, and Pipeline DSL compiler: parsing, validation, and SQL/Rust/TypeScript/IR/POSIX-sh code generation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
+
+[workspace]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/thinkseek/spawn-dsl"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+# Preserve exact JSON number tokens for the FoldSpec safe-integer boundary.
+serde_json = { version = "1", features = ["raw_value"] }
+thiserror = "2"
+
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "packed"
+
+[profile.test]
+inherits = "dev"
+
+[profile.release]
+debug = false
+lto = "thin"
+codegen-units = 1
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+doc_markdown = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
