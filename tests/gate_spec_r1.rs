@@ -22,6 +22,9 @@
 //! * compile-time rejection of the shared strict JSON path grammar and the
 //!   strict metric leaf-key rule.
 
+#[macro_use]
+mod support;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -230,16 +233,7 @@ fn strict_json_accepts_exact_typed_matrix_and_emits_metrics() {
         "stdout={}\nstderr={}",
         ran.stdout, ran.stderr
     );
-    assert!(
-        ran.stdout.contains("METRIC score n=42"),
-        "metric line missing: {}",
-        ran.stdout
-    );
-    assert!(
-        ran.stdout.contains("METRIC item_id id=7"),
-        "nested metric line missing: {}",
-        ran.stdout
-    );
+    contains_all!(&ran.stdout; "METRIC score n=42", "METRIC item_id id=7",);
 }
 
 #[test]
@@ -315,16 +309,7 @@ fn strict_json_rejects_non_standard_constants_on_stdout_and_expected() {
     );
     let ran = run_sh(&sh, &[("MOCK_JSON", r#"{"x": NaN}"#)]);
     assert_ne!(ran.status, 0);
-    assert!(
-        ran.stderr.contains("last stdout is not strict JSON"),
-        "{}",
-        ran.stderr
-    );
-    assert!(
-        ran.stderr.contains("non-standard JSON constant"),
-        "{}",
-        ran.stderr
-    );
+    contains_all!(&ran.stderr; "last stdout is not strict JSON", "non-standard JSON constant",);
 
     // A composite expected operand containing NaN passes the bare-token
     // compile check but is rejected by the runtime strict parser.
@@ -336,12 +321,7 @@ fn strict_json_rejects_non_standard_constants_on_stdout_and_expected() {
     );
     let ran2 = run_sh(&sh2, &[("MOCK_JSON", r#"{"x":1}"#)]);
     assert_ne!(ran2.status, 0);
-    assert!(
-        ran2.stderr
-            .contains("expected operand `[NaN]` is not strict JSON"),
-        "{}",
-        ran2.stderr
-    );
+    support::assert_contains(&ran2.stderr, "expected operand `[NaN]` is not strict JSON");
 
     // A non-numeric metric value fails cleanly.
     let dir3 = fresh_dir("metric-nonnumeric");
@@ -352,7 +332,7 @@ fn strict_json_rejects_non_standard_constants_on_stdout_and_expected() {
     );
     let ran3 = run_sh(&sh3, &[("MOCK_JSON", r#"{"name":"score"}"#)]);
     assert_ne!(ran3.status, 0);
-    assert!(ran3.stderr.contains("is not numeric"), "{}", ran3.stderr);
+    support::assert_contains(&ran3.stderr, "is not numeric");
 }
 
 #[test]
@@ -391,22 +371,11 @@ scenario "r1-sep-neg" {
     let sh2 = write_gate(&dir2, "sep-neg", neg_src);
     let ran2 = run_sh(&sh2, &[]);
     assert_ne!(ran2.status, 0);
-    assert!(
-        ran2.stderr
-            .contains("needle not found in stdout: SPAWN WARNING secret-boom"),
-        "{}",
-        ran2.stderr
+    contains_all!(
+        &ran2.stderr;
+        "needle not found in stdout: SPAWN WARNING secret-boom", "SPAWN WARNING secret-boom",
     );
-    assert!(
-        ran2.stderr.contains("SPAWN WARNING secret-boom"),
-        "diagnostics must replay captured stderr: {}",
-        ran2.stderr
-    );
-    assert!(
-        !ran2.stderr.contains("not strict JSON"),
-        "stderr noise must not corrupt the stdout JSON parse: {}",
-        ran2.stderr
-    );
+    support::assert_not_contains(&ran2.stderr, "not strict JSON");
 }
 
 #[test]
@@ -497,9 +466,9 @@ fn tick_happy_path_filters_session_and_passes_exact_submit_payload() {
     );
 
     let logged = fs::read_to_string(&submit_log).expect("submit log written");
-    assert!(
-        logged.contains("submit --agent agent_r1 --session session_r1 --action {\"type\":\"input\",\"text\":\"check queue\"}"),
-        "exact structured submit payload must reach SPAWN_BIN as one argv:\n{logged}"
+    support::assert_contains(
+        &logged,
+        "submit --agent agent_r1 --session session_r1 --action {\"type\":\"input\",\"text\":\"check queue\"}",
     );
 }
 
@@ -527,11 +496,7 @@ fn mock_spawn_rejects_unprefixed_ids_like_the_real_cli() {
         "{}",
         String::from_utf8_lossy(&bad.stderr)
     );
-    assert!(
-        String::from_utf8_lossy(&bad.stderr).contains("invalid agent id"),
-        "{}",
-        String::from_utf8_lossy(&bad.stderr)
-    );
+    support::assert_contains(&String::from_utf8_lossy(&bad.stderr), "invalid agent id");
 
     let bad_session = Command::new("sh")
         .arg(mock.as_path())
@@ -547,7 +512,10 @@ fn mock_spawn_rejects_unprefixed_ids_like_the_real_cli() {
         .output()
         .expect("run mock");
     assert_eq!(bad_session.status.code(), Some(3));
-    assert!(String::from_utf8_lossy(&bad_session.stderr).contains("invalid session id"));
+    support::assert_contains(
+        &String::from_utf8_lossy(&bad_session.stderr),
+        "invalid session id",
+    );
 
     let good = Command::new("sh")
         .arg(mock.as_path())
@@ -590,12 +558,7 @@ fn tick_timeout_uses_monotonic_deadline_and_exits_one_near_budget() {
         ],
     );
     assert_eq!(ran.status, 1, "timeout must exit 1: {}", ran.stderr);
-    assert!(
-        ran.stderr
-            .contains("timed out after 1s waiting for state=working"),
-        "{}",
-        ran.stderr
-    );
+    support::assert_contains(&ran.stderr, "timed out after 1s waiting for state=working");
     // The monotonic deadline honors the full float budget (the old integer
     // clock race could fire at ~half the requested seconds).
     assert!(
@@ -637,7 +600,7 @@ fn tick_hanging_tick_subprocess_is_clamped_to_deadline() {
         ],
     );
     assert_eq!(ran.status, 1, "{}", ran.stderr);
-    assert!(ran.stderr.contains("timed out after"), "{}", ran.stderr);
+    support::assert_contains(&ran.stderr, "timed out after");
     assert!(
         ran.elapsed < Duration::from_secs(8),
         "hanging tick was not clamped: {:?}",
@@ -685,10 +648,7 @@ fn compile_time_path_grammar_rejects_malformed_paths() {
         let err = compile_gate_spec(&src)
             .expect_err(&format!("path `{path}` must be rejected at compile time"));
         let msg = err.to_string();
-        assert!(
-            msg.contains("invalid assert_json_eq json_path"),
-            "path `{path}` gave wrong diagnostic: {msg}"
-        );
+        support::assert_contains(&msg, "invalid assert_json_eq json_path");
     }
 }
 
@@ -783,9 +743,8 @@ fn compile_time_rejects_wire_ids_without_spawn_prefixes() {
     let src = std::fs::read_to_string(root.join("specs/gates/040-queue-core.gate"))
         .expect("040-queue-core.gate exists");
     let bundle = compile_gate_spec(&src).expect("updated 040 gate compiles");
-    assert!(bundle.posix_sh.contains("agent_040_queue_core"));
-    assert!(bundle.posix_sh.contains("session_040_queue_core"));
-    assert!(!bundle.posix_sh.contains("agent=\"claude\""));
+    contains_all!(&bundle.posix_sh; "agent_040_queue_core", "session_040_queue_core",);
+    support::assert_not_contains(&bundle.posix_sh, "agent=\"claude\"");
 }
 
 #[test]
@@ -807,11 +766,7 @@ fn strict_json_decimal_numbers_keep_exact_values_beyond_float64() {
         "decimal exactness gate must pass:\nstdout={}\nstderr={}",
         ran.stdout, ran.stderr
     );
-    assert!(
-        ran.stdout.contains("METRIC tiny_m tiny=0.0000001"),
-        "fixed-point tiny metric line missing: {}",
-        ran.stdout
-    );
+    support::assert_contains(&ran.stdout, "METRIC tiny_m tiny=0.0000001");
 
     // The float64 rounding collision 9007199254740992.0 vs 9007199254740993.0
     // must be a mismatch with exact decimal diagnostics on both sides.
@@ -823,7 +778,7 @@ fn strict_json_decimal_numbers_keep_exact_values_beyond_float64() {
     );
     let ran2 = run_sh(&sh2, &[("MOCK_JSON", r#"{"x":9007199254740992.0}"#)]);
     assert_ne!(ran2.status, 0);
-    assert!(ran2.stderr.contains("mismatch"), "{}", ran2.stderr);
+    support::assert_contains(&ran2.stderr, "mismatch");
     assert!(
         ran2.stderr.contains("9007199254740992.0") && ran2.stderr.contains("9007199254740993.0"),
         "diagnostics must preserve exact decimal literals:\n{}",
@@ -843,12 +798,8 @@ fn strict_json_decimal_numbers_keep_exact_values_beyond_float64() {
         "1e400 and 2e400 must not compare equal after Decimal parsing:\n{}",
         ran3.stderr
     );
-    assert!(ran3.stderr.contains("mismatch"), "{}", ran3.stderr);
-    assert!(
-        !ran3.stderr.contains("inf"),
-        "diagnostics must not mention inf:\n{}",
-        ran3.stderr
-    );
+    support::assert_contains(&ran3.stderr, "mismatch");
+    support::assert_not_contains(&ran3.stderr, "inf");
 }
 
 #[test]
@@ -862,11 +813,7 @@ fn metric_formats_fixed_point_and_rejects_negative_and_bool() {
     );
     let ran = run_sh(&sh, &[("MOCK_JSON", r#"{"score":0.0000001}"#)]);
     assert_eq!(ran.status, 0, "{}", ran.stderr);
-    assert!(
-        ran.stdout.contains("METRIC score score=0.0000001"),
-        "{}",
-        ran.stdout
-    );
+    support::assert_contains(&ran.stdout, "METRIC score score=0.0000001");
 
     // Exponent spelling in the source still renders plain fixed point.
     let dir_e = fresh_dir("metric-exp");
@@ -877,11 +824,7 @@ fn metric_formats_fixed_point_and_rejects_negative_and_bool() {
     );
     let ran_e = run_sh(&sh_e, &[("MOCK_JSON", r#"{"score":1e-7}"#)]);
     assert_eq!(ran_e.status, 0, "{}", ran_e.stderr);
-    assert!(
-        ran_e.stdout.contains("METRIC score score=0.0000001"),
-        "{}",
-        ran_e.stdout
-    );
+    support::assert_contains(&ran_e.stdout, "METRIC score score=0.0000001");
 
     // Large integer renders without exponent or precision loss.
     let dir_big = fresh_dir("metric-big");
@@ -895,12 +838,9 @@ fn metric_formats_fixed_point_and_rejects_negative_and_bool() {
         &[("MOCK_JSON", r#"{"score":123456789012345678901234567890}"#)],
     );
     assert_eq!(ran_big.status, 0, "{}", ran_big.stderr);
-    assert!(
-        ran_big
-            .stdout
-            .contains("METRIC score score=123456789012345678901234567890"),
-        "{}",
-        ran_big.stdout
+    support::assert_contains(
+        &ran_big.stdout,
+        "METRIC score score=123456789012345678901234567890",
     );
 
     // Negative metric values cannot match the consumer `[0-9.]+` regex.
@@ -912,11 +852,7 @@ fn metric_formats_fixed_point_and_rejects_negative_and_bool() {
     );
     let ran_neg = run_sh(&sh_neg, &[("MOCK_JSON", r#"{"score":-0.5}"#)]);
     assert_ne!(ran_neg.status, 0);
-    assert!(
-        ran_neg.stderr.contains("must be non-negative"),
-        "{}",
-        ran_neg.stderr
-    );
+    support::assert_contains(&ran_neg.stderr, "must be non-negative");
 
     // Bool is not a metric number (bool-before-number distinction).
     let dir_bool = fresh_dir("metric-bool");
@@ -927,11 +863,7 @@ fn metric_formats_fixed_point_and_rejects_negative_and_bool() {
     );
     let ran_bool = run_sh(&sh_bool, &[("MOCK_JSON", r#"{"score":true}"#)]);
     assert_ne!(ran_bool.status, 0);
-    assert!(
-        ran_bool.stderr.contains("is not numeric"),
-        "{}",
-        ran_bool.stderr
-    );
+    support::assert_contains(&ran_bool.stderr, "is not numeric");
 }
 
 #[test]
@@ -975,11 +907,7 @@ scenario "r3-contains-multiline-neg" {
         ran2.status, 0,
         "newline needle must be literal, not OR-split"
     );
-    assert!(
-        ran2.stderr.contains("needle not found in stdout: alpha"),
-        "diagnostic must show the literal needle prefix:\n{}",
-        ran2.stderr
-    );
+    support::assert_contains(&ran2.stderr, "needle not found in stdout: alpha");
 
     // Empty needle is a literal substring of every buffer (including empty).
     let empty_src = r#"
@@ -1059,11 +987,7 @@ scenario "r3-contains-missing-trail-nl" {
         ran6.status, 0,
         "a buffer without the trailing newline must not match the newline needle"
     );
-    assert!(
-        ran6.stderr.contains("needle not found in stdout: alpha"),
-        "{}",
-        ran6.stderr
-    );
+    support::assert_contains(&ran6.stderr, "needle not found in stdout: alpha");
 }
 
 #[test]
@@ -1131,61 +1055,20 @@ scenario "r4-capture-structure" {
 "#;
     let bundle = compile_gate_spec(src).expect("structural gate compiles");
     let sh = &bundle.posix_sh;
-    assert!(
-        sh.contains("_dsl_out_file=$(mktemp \"${TMPDIR:-/tmp}/spawn-dsl-gate-out.XXXXXX\")"),
-        "stdout mktemp pair missing:\n{sh}"
+    contains_all!(
+        &sh;
+        "_dsl_out_file=$(mktemp \"${TMPDIR:-/tmp}/spawn-dsl-gate-out.XXXXXX\")",
+        "_dsl_err_file=$(mktemp \"${TMPDIR:-/tmp}/spawn-dsl-gate-err.XXXXXX\")", "trap '_dsl_cleanup' EXIT",
+        "trap '_dsl_cleanup; exit 130' INT", "trap '_dsl_cleanup; exit 143' TERM",
+        " > \"$_dsl_out_file\" 2> \"$_dsl_err_file\"",
+        "python3 -I -c \"$DSL_JSON_ASSERT_PY\" \"$_dsl_out_file\" \"$_dsl_err_file\"",
+        "python3 -I -c \"$DSL_JSON_METRIC_PY\" \"$_dsl_out_file\" \"$_dsl_err_file\"",
+        "python3 -I -c \"$DSL_CONTAINS_PY\" \"$_dsl_out_file\" \"$_dsl_err_file\"",
+        r#"run_cli(["status", "--json", "--all"], rem)"#,
     );
-    assert!(
-        sh.contains("_dsl_err_file=$(mktemp \"${TMPDIR:-/tmp}/spawn-dsl-gate-err.XXXXXX\")"),
-        "stderr mktemp pair missing:\n{sh}"
-    );
-    assert!(
-        sh.contains("trap '_dsl_cleanup' EXIT"),
-        "EXIT trap missing:\n{sh}"
-    );
-    assert!(
-        sh.contains("trap '_dsl_cleanup; exit 130' INT"),
-        "INT trap missing:\n{sh}"
-    );
-    assert!(
-        sh.contains("trap '_dsl_cleanup; exit 143' TERM"),
-        "TERM trap missing:\n{sh}"
-    );
-    assert!(
-        sh.contains(" > \"$_dsl_out_file\" 2> \"$_dsl_err_file\""),
-        "Run must redirect into the capture files:\n{sh}"
-    );
-    assert!(
-        sh.contains("python3 -I -c \"$DSL_JSON_ASSERT_PY\" \"$_dsl_out_file\" \"$_dsl_err_file\""),
-        "json assert helper must receive capture paths as argv:\n{sh}"
-    );
-    assert!(
-        sh.contains("python3 -I -c \"$DSL_JSON_METRIC_PY\" \"$_dsl_out_file\" \"$_dsl_err_file\""),
-        "metric helper must receive capture paths as argv:\n{sh}"
-    );
-    assert!(
-        sh.contains("python3 -I -c \"$DSL_CONTAINS_PY\" \"$_dsl_out_file\" \"$_dsl_err_file\""),
-        "contains helper must receive capture paths as argv:\n{sh}"
-    );
-    assert!(
-        sh.contains(r#"run_cli(["status", "--json", "--all"], rem)"#),
-        "tick poller must probe status with --all:\n{sh}"
-    );
-    assert!(
-        !sh.contains("DSL_LAST_OUT"),
-        "old env stdout transport must be removed"
-    );
-    assert!(
-        !sh.contains("DSL_LAST_ERR"),
-        "old env stderr transport must be removed"
-    );
-    assert!(
-        !sh.contains("last_out="),
-        "command-substitution capture must be removed"
-    );
-    assert!(
-        !sh.contains("last_err_file"),
-        "old single err-file name must be gone"
+    not_contains_all!(
+        &sh;
+        "DSL_LAST_OUT", "DSL_LAST_ERR", "last_out=", "last_err_file",
     );
 }
 
@@ -1224,11 +1107,7 @@ scenario "r4-big-capture" {{
         &ran.stdout[ran.stdout.len().saturating_sub(200)..],
         ran.stderr
     );
-    assert!(
-        ran.stdout.contains("METRIC big score=42"),
-        "metric over the 3 MB buffer missing:\n{}",
-        ran.stdout
-    );
+    support::assert_contains(&ran.stdout, "METRIC big score=42");
     let leftovers: Vec<String> = fs::read_dir(&tmp)
         .expect("read TMPDIR")
         .filter_map(std::result::Result::ok)
@@ -1395,10 +1274,7 @@ fn tick_until_all_flag_observes_ended_session_with_live_false() {
         .expect("mock status plain");
     assert_eq!(plain.status.code(), Some(0));
     let plain_out = String::from_utf8_lossy(&plain.stdout);
-    assert!(
-        plain_out.contains(r#""sessions":[]"#),
-        "default view must hide ended live=false rows: {plain_out}"
-    );
+    support::assert_contains(&plain_out, r#""sessions":[]"#);
 
     let all = Command::new("sh")
         .arg(mock.as_path())
@@ -1448,11 +1324,9 @@ fn r5_tick_rejects_stale_ended_waiting_row_with_session_filter() {
         "stale ended WAITING row must time out: {}",
         ran.stderr
     );
-    assert!(
-        ran.stderr
-            .contains("timed out after 1s waiting for state=waiting session=session_r5"),
-        "{}",
-        ran.stderr
+    support::assert_contains(
+        &ran.stderr,
+        "timed out after 1s waiting for state=waiting session=session_r5",
     );
     assert!(
         ran.elapsed >= Duration::from_millis(700),
@@ -1484,17 +1358,8 @@ fn r5_tick_rejects_stale_ended_waiting_row_without_session_filter() {
         ],
     );
     assert_eq!(ran.status, 1, "{}", ran.stderr);
-    assert!(
-        ran.stderr
-            .contains("timed out after 1s waiting for state=waiting"),
-        "{}",
-        ran.stderr
-    );
-    assert!(
-        !ran.stderr.contains("session="),
-        "no session filter means no session suffix in the diagnostic: {}",
-        ran.stderr
-    );
+    support::assert_contains(&ran.stderr, "timed out after 1s waiting for state=waiting");
+    support::assert_not_contains(&ran.stderr, "session=");
 }
 
 #[test]
@@ -1543,11 +1408,9 @@ fn r5_run_exit_builtin_is_confined_to_subshell() {
     let src = "scenario \"r5-subshell-exit\" {\n    step \"exit-builtin\" {\n        run \"exit\" \"0\";\n        assert_exit 9;\n    }\n}\n";
     let sh = write_gate(&dir, "r5-run-exit-subshell", src);
     let script = fs::read_to_string(&sh).expect("read generated gate script");
-    assert!(
-        script.contains(
-            "set +e\n( 'exit' '0' ) > \"$_dsl_out_file\" 2> \"$_dsl_err_file\"\nlast_rc=$?\nset -e"
-        ),
-        "Run must wrap the command in a capturing subshell:\n{script}"
+    support::assert_contains(
+        &script,
+        "set +e\n( 'exit' '0' ) > \"$_dsl_out_file\" 2> \"$_dsl_err_file\"\nlast_rc=$?\nset -e",
     );
     let ran = run_sh(&sh, &[]);
     assert_eq!(
@@ -1555,9 +1418,5 @@ fn r5_run_exit_builtin_is_confined_to_subshell() {
         "assert_exit 9 against a captured exit 0 must fail the gate:\nstdout={}\nstderr={}",
         ran.stdout, ran.stderr
     );
-    assert!(
-        ran.stderr.contains("assert_exit: expected 9 but got 0"),
-        "{}",
-        ran.stderr
-    );
+    support::assert_contains(&ran.stderr, "assert_exit: expected 9 but got 0");
 }

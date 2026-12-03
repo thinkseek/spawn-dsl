@@ -19,6 +19,9 @@
 
 #![allow(missing_docs)]
 
+#[macro_use]
+mod support;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -26,10 +29,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use spawn_dsl::DslError;
 use spawn_dsl::pipeline::{
-    ActionAst, ActionIr, CombinatorAst, ConcurrencyIr, GatePipelineIr, MetricOp, MetricOpIr,
-    PipelineAst, PluginKindIr, PolicyCombinatorIr, PolicyDefAst, SandboxIr, SandboxLevel, Spanned,
-    StageAst, StageKind, StageKindIr, StagePolicyAst, TrustFloorAst, check_pipeline, compile_ir,
-    compile_pipeline, parse_pipeline, render_pipeline_json,
+    ActionIr, CombinatorAst, ConcurrencyIr, GatePipelineIr, MetricOp, MetricOpIr, PipelineAst,
+    PolicyCombinatorIr, SandboxIr, StageKindIr, check_pipeline, compile_ir, compile_pipeline,
+    parse_pipeline, render_pipeline_json,
 };
 
 // ---------------------------------------------------------------------------
@@ -38,10 +40,6 @@ use spawn_dsl::pipeline::{
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn spanned<T>(value: T) -> Spanned<T> {
-    Spanned::new(value, spawn_dsl::Span::default())
 }
 
 const FLOOR_STRICT: &str = r#"
@@ -198,17 +196,20 @@ fn repo_pipeline_specs_match_committed_golden_ir_byte_for_byte() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn golden_contract_shape_topology_and_deterministic_maps() {
+    use serde_json::json;
+
     let root = repo_root();
     let load = |stem: &str| {
         let src = fs::read_to_string(root.join(format!("specs/pipelines/{stem}.pipeline")))
             .expect("read spec");
-        compile_pipeline(&src).expect("compile spec")
+        let bundle = compile_pipeline(&src).expect("compile spec");
+        serde_json::to_value(bundle.ir).expect("serialize IR")
     };
 
     let rust = load("spawn-rust");
     assert_eq!(
-        rust.ir.topo_order,
-        vec![
+        rust["topo_order"],
+        json!([
             "rust-static-audit",
             "rust-clippy",
             "rust-build",
@@ -216,14 +217,11 @@ fn golden_contract_shape_topology_and_deterministic_maps() {
             "rust-latency-bench",
             "rust-queue-core",
             "rust-red-green"
-        ]
+        ])
     );
+    // Source stage order is distinct from deterministic topo order.
     assert_eq!(
-        rust.ir
-            .stages
-            .iter()
-            .map(|s| s.id.as_str())
-            .collect::<Vec<_>>(),
+        support::ids(&rust, "stages", "id"),
         vec![
             "rust-static-audit",
             "rust-clippy",
@@ -236,10 +234,10 @@ fn golden_contract_shape_topology_and_deterministic_maps() {
     );
     // `policies` is a BTreeMap: wire keys are sorted regardless of source order.
     assert_eq!(
-        rust.ir
-            .policies
+        rust["policies"]
+            .as_object()
+            .unwrap()
             .keys()
-            .map(String::as_str)
             .collect::<Vec<_>>(),
         vec![
             "rust_audit_policy",
@@ -248,326 +246,191 @@ fn golden_contract_shape_topology_and_deterministic_maps() {
             "rust_test_policy"
         ]
     );
+
     // Round 2 floor audit stage: a real `static_audit` builtin with an empty
     // trigger list and no environment.
-    let audit = rust
-        .ir
-        .stages
-        .iter()
-        .find(|s| s.id == "rust-static-audit")
-        .expect("audit stage");
-    assert_eq!(audit.kind, StageKindIr::StaticAudit);
-    assert_eq!(
-        audit.action,
-        ActionIr::Builtin {
-            name: "static_audit".to_string()
-        }
+    support::assert_contract(
+        support::stage(&rust, "rust-static-audit"),
+        &json!({
+            "kind": "static_audit",
+            "when_changed": [], "env": {}, "depends_on": [],
+            "action": {"kind": "builtin", "name": "static_audit"},
+            "policy": [{"kind": "pass_k_of_n", "k": 1, "n": 1}]
+        }),
     );
-    assert!(audit.when_changed.is_empty());
-    assert!(audit.env.is_empty());
-    assert!(audit.depends_on.is_empty());
-    assert!(matches!(
-        audit.policy.as_slice(),
-        [PolicyCombinatorIr::PassKOfN { k: 1, n: 1 }]
-    ));
     // The clippy stage carries the toolchain environment (BTreeMap order).
-    let clippy_stage = rust
-        .ir
-        .stages
-        .iter()
-        .find(|s| s.id == "rust-clippy")
-        .expect("clippy stage");
+    let clippy = support::stage(&rust, "rust-clippy");
     assert_eq!(
-        clippy_stage
-            .env
-            .keys()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-        vec!["CARGO_TARGET_DIR", "RUSTUP_TOOLCHAIN"]
+        clippy["env"],
+        json!({"CARGO_TARGET_DIR": "target", "RUSTUP_TOOLCHAIN": "1.95.0"})
     );
-    assert_eq!(
-        clippy_stage.action,
-        ActionIr::Plugin {
-            plugin: "rust-clippy-runner".to_string(),
-            args: vec!["--workspace".to_string(), "--all-targets".to_string()]
-        }
-    );
-    assert_eq!(
-        clippy_stage.depends_on,
-        vec!["rust-static-audit".to_string()]
+    support::assert_contract(
+        clippy,
+        &json!({
+            "action": {"kind": "plugin", "plugin": "rust-clippy-runner",
+                       "args": ["--workspace", "--all-targets"]},
+            "depends_on": ["rust-static-audit"]
+        }),
     );
     // Named policy chains are flattened into the referencing stage. Round 2
     // keeps exactly one attempt-driver per chain: pass(3 of 3) plus the
     // non-driving test-count metric guard (the old retry driver moved out).
-    let tests = rust
-        .ir
-        .stages
-        .iter()
-        .find(|s| s.id == "rust-cargo-tests")
-        .expect("tests stage");
-    assert_eq!(tests.policy.len(), 2);
-    assert!(matches!(
-        tests.policy[0],
-        PolicyCombinatorIr::PassKOfN { k: 3, n: 3 }
-    ));
-    assert!(matches!(
-        &tests.policy[1],
-        PolicyCombinatorIr::MetricGuard {
-            metric,
-            op: MetricOpIr::GeBaselineRatio,
-            value
-        } if metric == "rust_test_count" && (*value - 0.98).abs() < 1e-12
-    ));
+    support::assert_contract(
+        support::stage(&rust, "rust-cargo-tests"),
+        &json!({
+            "policy": [
+                {"kind": "pass_k_of_n", "k": 3, "n": 3},
+                {"kind": "metric_guard", "metric": "rust_test_count",
+                 "op": "ge_baseline_ratio", "value": 0.98}
+            ]
+        }),
+    );
     // The red-green stage keeps its sole red_before_green driver.
-    let red_green = rust
-        .ir
-        .stages
-        .iter()
-        .find(|s| s.id == "rust-red-green")
-        .expect("red-green stage");
-    assert!(matches!(
-        red_green.policy.as_slice(),
-        [PolicyCombinatorIr::RedBeforeGreen]
-    ));
-    assert_eq!(
-        red_green.action,
-        ActionIr::Scenario {
-            path: "rsi/scenarios/check-tests.sh".to_string()
-        }
+    support::assert_contract(
+        support::stage(&rust, "rust-red-green"),
+        &json!({
+            "policy": [{"kind": "red_before_green"}],
+            "action": {"kind": "scenario", "path": "rsi/scenarios/check-tests.sh"}
+        }),
     );
     // Round 3: the latency bench stage is driven by the pinned POSIX plugin
     // `rust-latency-bench-probe` (the script runs the locked offline
     // `cargo bench --workspace --no-run` compile probe and emits
     // `METRIC p99_ms <positive-ms>`); the p99 baseline-ratio guard is kept.
-    let bench = rust
-        .ir
-        .stages
-        .iter()
-        .find(|s| s.id == "rust-latency-bench")
-        .expect("bench stage");
-    assert_eq!(
-        bench.action,
-        ActionIr::Plugin {
-            plugin: "rust-latency-bench-probe".to_string(),
-            args: vec![]
-        }
+    support::assert_contract(
+        support::stage(&rust, "rust-latency-bench"),
+        &json!({
+            "action": {"kind": "plugin", "plugin": "rust-latency-bench-probe", "args": []},
+            "policy": [{"kind": "metric_guard", "metric": "p99_ms",
+                        "op": "le_baseline_ratio", "value": 1.1}]
+        }),
     );
-    assert!(matches!(
-        bench.policy[0],
-        PolicyCombinatorIr::MetricGuard {
-            metric: ref m,
-            op: MetricOpIr::LeBaselineRatio,
-            value
-        } if m == "p99_ms" && (value - 1.10).abs() < 1e-12
-    ));
-    let latency_plugin = rust
-        .ir
-        .plugins
-        .iter()
-        .find(|p| p.name == "rust-latency-bench-probe")
-        .expect("latency bench plugin");
-    assert_eq!(latency_plugin.kind, PluginKindIr::Executable);
-    assert_eq!(
-        latency_plugin.entrypoint,
-        "specs/pipelines/plugins/rust-latency-bench.sh"
-    );
-    assert_eq!(
-        latency_plugin.capabilities,
-        vec![
-            "cargo".to_string(),
-            "bench".to_string(),
-            "metric".to_string()
-        ]
-    );
-    assert_eq!(
-        latency_plugin.sha256.as_deref(),
-        Some("2cf64c5a33e00e6c627d6966fef0985d43147678ab06c915782d671329dfb727")
+    support::assert_contract(
+        support::plugin(&rust, "rust-latency-bench-probe"),
+        &json!({
+            "kind": "executable",
+            "entrypoint": "specs/pipelines/plugins/rust-latency-bench.sh",
+            "capabilities": ["cargo", "bench", "metric"],
+            "sha256": "2cf64c5a33e00e6c627d6966fef0985d43147678ab06c915782d671329dfb727"
+        }),
     );
     // Real SHA-256 pins survive lowering.
-    let clippy_plugin = rust
-        .ir
-        .plugins
-        .iter()
-        .find(|p| p.name == "rust-clippy-runner")
-        .expect("clippy plugin");
-    assert_eq!(
-        clippy_plugin.sha256.as_deref(),
-        Some("c4752128bc1086419fde550ca63841e0abec0dbe6b07231bcdb67a49af085ca3")
+    support::assert_contract(
+        support::plugin(&rust, "rust-clippy-runner"),
+        &json!({
+            "kind": "executable",
+            "sha256": "c4752128bc1086419fde550ca63841e0abec0dbe6b07231bcdb67a49af085ca3"
+        }),
     );
-    assert_eq!(clippy_plugin.kind, PluginKindIr::Executable);
     // Round 2 P1-5: the queue GateSpec plugin pins the GENERATED POSIX entry
     // point with its real on-disk sha256 (not the .gate source).
-    let queue_plugin = rust
-        .ir
-        .plugins
-        .iter()
-        .find(|p| p.name == "rust-queue-gate-spec")
-        .expect("queue gate-spec plugin");
-    assert_eq!(queue_plugin.kind, PluginKindIr::GateSpec);
-    assert_eq!(
-        queue_plugin.entrypoint,
-        "specs/generated/gates/040-queue-core.sh"
+    support::assert_contract(
+        support::plugin(&rust, "rust-queue-gate-spec"),
+        &json!({
+            "kind": "gate_spec",
+            "entrypoint": "specs/generated/gates/040-queue-core.sh",
+            "sha256": "9b216e59aafb7bc9e58ccd8fd345c13120c431ae76ac97028759d3f7fb9f4e3d"
+        }),
     );
-    assert_eq!(
-        queue_plugin.sha256.as_deref(),
-        Some("9b216e59aafb7bc9e58ccd8fd345c13120c431ae76ac97028759d3f7fb9f4e3d")
-    );
-    let queue_stage = rust
-        .ir
-        .stages
-        .iter()
-        .find(|s| s.id == "rust-queue-core")
-        .expect("queue stage");
-    assert_eq!(
-        queue_stage.action,
-        ActionIr::Plugin {
-            plugin: "rust-queue-gate-spec".to_string(),
-            args: vec!["--queue".to_string(), "core".to_string()]
-        }
+    support::assert_contract(
+        support::stage(&rust, "rust-queue-core"),
+        &json!({
+            "action": {"kind": "plugin", "plugin": "rust-queue-gate-spec", "args": ["--queue", "core"]}
+        }),
     );
 
     let web = load("web-frontend");
     assert_eq!(
-        web.ir.topo_order,
-        vec![
+        web["topo_order"],
+        json!([
             "web-static-audit",
             "web-typecheck",
             "web-build-bundle",
             "web-unit-tests",
             "web-toolchain-gate",
             "web-bundle-size-judge"
-        ]
+        ])
     );
     // Round 2: the web floor audit is a genuine unconditional builtin stage.
-    let web_audit = web
-        .ir
-        .stages
-        .iter()
-        .find(|s| s.id == "web-static-audit")
-        .expect("web static audit stage");
-    assert_eq!(web_audit.kind, StageKindIr::StaticAudit);
-    assert_eq!(
-        web_audit.action,
-        ActionIr::Builtin {
-            name: "static_audit".to_string()
-        }
+    support::assert_contract(
+        support::stage(&web, "web-static-audit"),
+        &json!({
+            "kind": "static_audit", "when_changed": [],
+            "action": {"kind": "builtin", "name": "static_audit"}
+        }),
     );
-    assert!(web_audit.when_changed.is_empty());
-    let web_typecheck = web
-        .ir
-        .stages
-        .iter()
-        .find(|s| s.id == "web-typecheck")
-        .expect("web typecheck stage");
-    assert_eq!(
-        web_typecheck.depends_on,
-        vec!["web-static-audit".to_string()]
+    support::assert_contract(
+        support::stage(&web, "web-typecheck"),
+        &json!({
+            "depends_on": ["web-static-audit"]
+        }),
     );
     // The sole retry driver in the web golden is retry_on_flake(1); the old
     // chain carried no other driver, and the audit/typecheck chains are
     // single pass(1 of 1) drivers.
-    let web_tests = web
-        .ir
-        .stages
-        .iter()
-        .find(|s| s.id == "web-unit-tests")
-        .expect("web unit tests stage");
-    assert!(matches!(
-        web_tests.policy.as_slice(),
-        [PolicyCombinatorIr::RetryOnFlake { max_retries: 1 }]
-    ));
-    let judge = web
-        .ir
-        .plugins
-        .iter()
-        .find(|p| p.name == "web-bundle-judge")
-        .expect("bundle judge plugin");
-    assert_eq!(judge.kind, PluginKindIr::HttpJudge);
-    assert_eq!(
-        judge.entrypoint,
-        "https://judge.spawn.internal/v1/bundle-size"
+    support::assert_contract(
+        support::stage(&web, "web-unit-tests"),
+        &json!({
+            "policy": [{"kind": "retry_on_flake", "max_retries": 1}]
+        }),
     );
-    assert!(
-        judge.sha256.is_none(),
-        "http_judge must not carry a sha256 pin (got {:?})",
-        judge.sha256
+    support::assert_contract(
+        support::plugin(&web, "web-bundle-judge"),
+        &json!({
+            "kind": "http_judge",
+            "entrypoint": "https://judge.spawn.internal/v1/bundle-size",
+            "sha256": null
+        }),
     );
-    let bundle_stage = web
-        .ir
-        .stages
-        .iter()
-        .find(|s| s.id == "web-build-bundle")
-        .expect("bundle stage");
-    assert!(matches!(
-        bundle_stage.policy.as_slice(),
-        [PolicyCombinatorIr::PassKOfN { k: 1, n: 1 }]
-    ));
+    support::assert_contract(
+        support::stage(&web, "web-build-bundle"),
+        &json!({
+            "policy": [{"kind": "pass_k_of_n", "k": 1, "n": 1}]
+        }),
+    );
 
     let poly = load("polyglot-service");
     assert_eq!(
-        poly.ir.topo_order,
-        vec![
+        poly["topo_order"],
+        json!([
             "go-hot-reload",
             "py-hot-reload",
             "rust-hot-reload",
             "quorum-judge"
-        ]
+        ])
     );
     // Round 2 P1-4: the poly quorum judge is an internal HTTPS DNS endpoint
     // (SSRF-safe host) with no sha256 pin.
-    let poly_judge_plugin = poly
-        .ir
-        .plugins
-        .iter()
-        .find(|p| p.name == "poly-quorum-judge")
-        .expect("poly quorum judge plugin");
-    assert_eq!(poly_judge_plugin.kind, PluginKindIr::HttpJudge);
-    assert_eq!(
-        poly_judge_plugin.entrypoint,
-        "https://judge.spawn.internal/v1/polyglot-quorum"
+    support::assert_contract(
+        support::plugin(&poly, "poly-quorum-judge"),
+        &json!({
+            "kind": "http_judge",
+            "entrypoint": "https://judge.spawn.internal/v1/polyglot-quorum",
+            "sha256": null
+        }),
     );
-    assert!(poly_judge_plugin.sha256.is_none());
     // Quorum stage list preserves authored order (not topo/lex order).
-    let quorum_policy = &poly.ir.policies["poly_quorum_policy"];
-    let quorum_stages = match &quorum_policy[0] {
-        PolicyCombinatorIr::Quorum { required, stages } => {
-            assert_eq!(*required, 2);
-            stages.iter().map(String::as_str).collect::<Vec<_>>()
-        }
-        other => panic!("expected quorum combinator, got {other:?}"),
-    };
-    assert_eq!(
-        quorum_stages,
-        vec!["py-hot-reload", "go-hot-reload", "rust-hot-reload"]
-    );
-    assert!(matches!(
-        &quorum_policy[1],
-        PolicyCombinatorIr::MetricGuard { op: MetricOpIr::Le, value, .. }
-            if (*value - 250.0).abs() < 1e-12
-    ));
-    assert!(matches!(
-        &quorum_policy[2],
-        PolicyCombinatorIr::MetricGuard { op: MetricOpIr::Ge, value, .. }
-            if (*value - 0.95).abs() < 1e-12
-    ));
+    let expected_quorum = json!([
+        {"kind": "quorum", "required": 2,
+         "stages": ["py-hot-reload", "go-hot-reload", "rust-hot-reload"]},
+        {"kind": "metric_guard", "metric": "hot_reload_p99_ms", "op": "le", "value": 250.0},
+        {"kind": "metric_guard", "metric": "judge_coverage", "op": "ge", "value": 0.95}
+    ]);
+    assert_eq!(poly["policies"]["poly_quorum_policy"], expected_quorum);
     // The judge stage carries the flattened chain including the quorum.
-    let judge_stage = poly
-        .ir
-        .stages
-        .iter()
-        .find(|s| s.id == "quorum-judge")
-        .expect("quorum judge stage");
-    assert_eq!(judge_stage.policy.len(), 3);
-    assert_eq!(judge_stage.sandbox, SandboxIr::Strict);
+    support::assert_contract(
+        support::stage(&poly, "quorum-judge"),
+        &json!({
+            "policy": expected_quorum, "sandbox": "strict"
+        }),
+    );
     // Parallel fan-out hint survives.
-    let py = poly
-        .ir
-        .stages
-        .iter()
-        .find(|s| s.id == "py-hot-reload")
-        .expect("py stage");
-    assert_eq!(py.concurrency, ConcurrencyIr::Parallel);
-    assert_eq!(py.sandbox, SandboxIr::Build);
+    support::assert_contract(
+        support::stage(&poly, "py-hot-reload"),
+        &json!({
+            "concurrency": "parallel", "sandbox": "build"
+        }),
+    );
 }
 
 #[test]
@@ -625,8 +488,7 @@ fn golden_json_pins_contract_key_order_and_tag_first_enums() {
     let tag_at = action_block.find("\"kind\"").expect("action tag");
     let name_at = action_block.find("\"name\"").expect("builtin name field");
     assert!(tag_at < name_at);
-    assert!(action_block.contains("\"kind\": \"builtin\""));
-    assert!(action_block.contains("\"name\": \"static_audit\""));
+    contains_all!(&action_block; "\"kind\": \"builtin\"", "\"name\": \"static_audit\"",);
 
     // The clippy stage carries the internally-tagged plugin action; its tag
     // must precede the `plugin` name field.
@@ -643,8 +505,7 @@ fn golden_json_pins_contract_key_order_and_tag_first_enums() {
     let clippy_tag = clippy_action.find("\"kind\"").expect("plugin action tag");
     let plugin_field = clippy_action.find("\"plugin\"").expect("plugin field");
     assert!(clippy_tag < plugin_field);
-    assert!(clippy_action.contains("\"kind\": \"plugin\""));
-    assert!(clippy_action.contains("\"plugin\": \"rust-clippy-runner\""));
+    contains_all!(&clippy_action; "\"kind\": \"plugin\"", "\"plugin\": \"rust-clippy-runner\"",);
 
     // Internally-tagged combinator in the named test policy chain.
     let policy_at = text
@@ -937,7 +798,7 @@ fn parse_check_and_compile_ir_steps_compose() {
     assert_eq!(topo, vec!["solo"]);
     let ir = compile_ir(&ast, &topo);
     let json = render_pipeline_json(&ir).expect("render");
-    assert!(json.contains("\"topo_order\": [\n    \"solo\"\n  ]"));
+    support::assert_contains(&json, "\"topo_order\": [\n    \"solo\"\n  ]");
 }
 
 // ---------------------------------------------------------------------------
@@ -962,11 +823,7 @@ fn cycle_is_reported_with_exact_chain_and_all_stage_ids() {
     }"#,
     );
     let err = expect_compile_err(&src);
-    assert!(
-        err.message.contains("dependency cycle"),
-        "expected cycle diagnostic, got: {}",
-        err.message
-    );
+    support::assert_contains(&err.message, "dependency cycle");
     for id in ["cyc-a", "cyc-b", "cyc-c"] {
         assert!(
             err.message.contains(id),
@@ -974,11 +831,7 @@ fn cycle_is_reported_with_exact_chain_and_all_stage_ids() {
             err.message
         );
     }
-    assert!(
-        err.message.contains(" -> "),
-        "cycle chain uses arrows: {}",
-        err.message
-    );
+    support::assert_contains(&err.message, " -> ");
 }
 
 #[test]
@@ -1316,57 +1169,27 @@ pipeline "t" version 1 {
 // ---------------------------------------------------------------------------
 
 fn ast_with_metric(value: f64, op: MetricOp) -> PipelineAst {
-    let zero = spawn_dsl::Span::default();
-    PipelineAst {
-        name: "ast-edge".to_string(),
-        name_span: zero,
-        version: 1,
-        version_span: zero,
-        span: zero,
-        trust_floor: TrustFloorAst {
-            span: zero,
-            protected_paths: vec![spanned("crates/".to_string())],
-            min_sandbox: SandboxLevel::Strict,
-            require_static_audit: false,
-            // Build-only AST fixture: the empty-tests structural rule has its
-            // own dedicated source-level tests below.
-            forbid_empty_tests: false,
-            max_timeout_s: 3600,
-            max_timeout_span: zero,
-        },
-        plugins: Vec::new(),
-        policies: vec![PolicyDefAst {
-            name: spanned("edge_policy".to_string()),
-            combinators: vec![CombinatorAst::MetricGuard {
-                metric: "m".to_string(),
-                op,
-                value,
-                span: zero,
-            }],
-            span: zero,
-        }],
-        stages: vec![StageAst {
-            id: spanned("s1".to_string()),
-            span: zero,
-            kind: StageKind::Build,
-            kind_span: zero,
-            depends_on: Vec::new(),
-            when_changed: Vec::new(),
-            sandbox: None,
-            sandbox_span: None,
-            timeout_s: 600,
-            timeout_span: zero,
-            concurrency: None,
-            concurrency_span: None,
-            cache_inputs: Vec::new(),
-            env: Vec::new(),
-            action: ActionAst::Builtin {
-                name: spanned("ok".to_string()),
-                span: zero,
-            },
-            policy: Some(StagePolicyAst::Named(spanned("edge_policy".to_string()))),
-        }],
-    }
+    // Build-only AST fixture: the empty-tests structural rule has its
+    // own dedicated source-level tests below.
+    let stage = builtin_stage("s1").replace(
+        "action = builtin(\"ok\");",
+        "policy = edge_policy;\n        action = builtin(\"ok\");",
+    );
+    let src = doc(r#"policy edge_policy = metric_guard "m" <= 1;"#, &stage);
+    let mut ast = parse_pipeline(&src).expect("valid metric guard fixture parses");
+    let CombinatorAst::MetricGuard {
+        op: parsed_op,
+        value: parsed_value,
+        ..
+    } = &mut ast.policies[0].combinators[0]
+    else {
+        panic!("expected metric guard");
+    };
+    *parsed_op = op;
+    *parsed_value = value;
+    ast.name = "ast-edge".to_string();
+    ast.stages[0].timeout_s = 600;
+    ast
 }
 
 #[test]
@@ -1374,11 +1197,7 @@ fn metric_guard_rejects_nan_infinity_zero_and_negative_at_ast_level() {
     for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
         let ast = ast_with_metric(value, MetricOp::Le);
         let err = check_pipeline(&ast).expect_err("non-positive/non-finite metric must fail");
-        assert!(
-            err.message.contains("finite and strictly positive"),
-            "value `{value}` should be rejected by the metric bound: {}",
-            err.message
-        );
+        support::assert_contains(&err.message, "finite and strictly positive");
     }
 
     let ast = ast_with_metric(0.95, MetricOp::Ge);
@@ -1454,7 +1273,7 @@ pipeline "cli-mini" version 1 {
     ]);
     assert_eq!(drift.status.code(), Some(1));
     let drift_err = String::from_utf8_lossy(&drift.stderr);
-    assert!(drift_err.contains("drift"), "stderr: {drift_err}");
+    support::assert_contains(&drift_err, "drift");
 
     // Delete the artifact -> missing artifact is also drift (fail closed).
     fs::remove_file(&artifact).expect("remove artifact");
@@ -1466,10 +1285,7 @@ pipeline "cli-mini" version 1 {
         out_s.as_str(),
     ]);
     assert_eq!(missing.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&missing.stderr).contains("drift"),
-        "missing artifact must report drift"
-    );
+    support::assert_contains(&String::from_utf8_lossy(&missing.stderr), "drift");
 
     // Recompile restores the artifact and check is green again.
     let recompile = run_cli(&[
@@ -1521,8 +1337,7 @@ pipeline "bad" version 1 {
     ]);
     assert_eq!(compile_bad.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&compile_bad.stderr);
-    assert!(stderr.contains("compile error"), "stderr: {stderr}");
-    assert!(stderr.contains("unknown stage `nope`"), "stderr: {stderr}");
+    contains_all!(&stderr; "compile error", "unknown stage `nope`",);
 
     // `check` on an uncompilable spec also exits 1 (it compiles before compare).
     let check_bad = run_cli(&[
@@ -1543,8 +1358,7 @@ pipeline "bad" version 1 {
     let help = run_cli(&["--help"]);
     assert!(help.status.success());
     let stdout = String::from_utf8_lossy(&help.stdout);
-    assert!(stdout.contains("pipeline compile <spec.pipeline>"));
-    assert!(stdout.contains("pipeline check <spec.pipeline>"));
+    contains_all!(&stdout; "pipeline compile <spec.pipeline>", "pipeline check <spec.pipeline>",);
 }
 
 #[test]
@@ -1899,12 +1713,7 @@ fn r3_http_judge_rejects_all_obfuscated_ip_literals_unconditionally() {
     for url in obfuscated_v4 {
         let src = http_judge_pipeline(url, "");
         let err = expect_compile_err(&src);
-        assert!(
-            err.message
-                .contains("non-canonical/obfuscated IPv4 literal"),
-            "obfuscated IPv4 `{url}` must be rejected as non-canonical, got: {}",
-            err.message
-        );
+        support::assert_contains(&err.message, "non-canonical/obfuscated IPv4 literal");
     }
 
     let embedded_v6 = [
@@ -1916,12 +1725,7 @@ fn r3_http_judge_rejects_all_obfuscated_ip_literals_unconditionally() {
     for url in embedded_v6 {
         let src = http_judge_pipeline(url, "");
         let err = expect_compile_err(&src);
-        assert!(
-            err.message
-                .contains("IPv4-mapped or IPv4-compatible IPv6 literal"),
-            "embedded IPv6 `{url}` must be rejected unconditionally, got: {}",
-            err.message
-        );
+        support::assert_contains(&err.message, "IPv4-mapped or IPv4-compatible IPv6 literal");
     }
 
     // Canonical forms that the contract explicitly allows must still compile.
@@ -1970,10 +1774,7 @@ fn r3_cli_http_judge_obfuscated_literals_exit_1() {
             String::from_utf8_lossy(&run.stderr)
         );
         let stderr = String::from_utf8_lossy(&run.stderr);
-        assert!(
-            stderr.contains("http_judge"),
-            "diagnostic must name http_judge for `{url}`: {stderr}"
-        );
+        support::assert_contains(&stderr, "http_judge");
     }
 }
 
@@ -1993,12 +1794,7 @@ fn r4_http_judge_trailing_dot_and_exact_numeric_label_rule() {
     for url in trailing_dot_v4 {
         let src = http_judge_pipeline(url, "");
         let err = expect_compile_err(&src);
-        assert!(
-            err.message
-                .contains("non-canonical/obfuscated IPv4 literal"),
-            "trailing-dot numeric host `{url}` must be rejected as non-canonical, got: {}",
-            err.message
-        );
+        support::assert_contains(&err.message, "non-canonical/obfuscated IPv4 literal");
     }
 
     // Malformed dot structure (multiple/leading trailing dots, empty labels,
@@ -2039,12 +1835,7 @@ fn r4_http_judge_trailing_dot_and_exact_numeric_label_rule() {
     for url in numeric_attempts {
         let src = http_judge_pipeline(url, "");
         let err = expect_compile_err(&src);
-        assert!(
-            err.message
-                .contains("non-canonical/obfuscated IPv4 literal"),
-            "numeric-label host `{url}` must be rejected as non-canonical, got: {}",
-            err.message
-        );
+        support::assert_contains(&err.message, "non-canonical/obfuscated IPv4 literal");
     }
 
     // The R4 false-positive regression: ordinary DNS names containing hex
@@ -2095,9 +1886,9 @@ fn r4_cli_trailing_dot_ip_exit_1_and_hex_dns_exit_0() {
             "trailing-dot `{url}` must exit 1; stderr: {}",
             String::from_utf8_lossy(&run.stderr)
         );
-        assert!(
-            String::from_utf8_lossy(&run.stderr).contains("non-canonical/obfuscated IPv4 literal"),
-            "trailing-dot `{url}` diagnostic must name the non-canonical literal"
+        support::assert_contains(
+            &String::from_utf8_lossy(&run.stderr),
+            "non-canonical/obfuscated IPv4 literal",
         );
     }
 
@@ -2152,11 +1943,7 @@ fn r4_cli_fold_gate_check_keep_drift_exit_1_while_pipeline_splits_io_exit_2() {
         "fold check with directory golden must keep pre-PR drift exit 1; stderr: {}",
         String::from_utf8_lossy(&fold.stderr)
     );
-    assert!(
-        String::from_utf8_lossy(&fold.stderr).contains("drift"),
-        "fold directory-golden failure must be reported as drift: {}",
-        String::from_utf8_lossy(&fold.stderr)
-    );
+    support::assert_contains(&String::from_utf8_lossy(&fold.stderr), "drift");
 
     // gate check: the first artifact is `<stem>.ir.json`; directory at it.
     let gate_spec = root.join("specs/gates/check-json-metric.gate");
@@ -2176,11 +1963,7 @@ fn r4_cli_fold_gate_check_keep_drift_exit_1_while_pipeline_splits_io_exit_2() {
         "gate check with directory golden must keep pre-PR drift exit 1; stderr: {}",
         String::from_utf8_lossy(&gate.stderr)
     );
-    assert!(
-        String::from_utf8_lossy(&gate.stderr).contains("drift"),
-        "gate directory-golden failure must be reported as drift: {}",
-        String::from_utf8_lossy(&gate.stderr)
-    );
+    support::assert_contains(&String::from_utf8_lossy(&gate.stderr), "drift");
 
     // pipeline check: the full exit-code matrix.
     let mini = r#"
@@ -2224,10 +2007,9 @@ pipeline "r4-exit" version 1 {
         pipe_out_s.as_str(),
     ]);
     assert_eq!(missing_golden.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&missing_golden.stderr).contains("drift: missing"),
-        "missing pipeline golden must be drift exit 1: {}",
-        String::from_utf8_lossy(&missing_golden.stderr)
+    support::assert_contains(
+        &String::from_utf8_lossy(&missing_golden.stderr),
+        "drift: missing",
     );
 
     // Mismatched golden -> drift exit 1.
@@ -2240,11 +2022,7 @@ pipeline "r4-exit" version 1 {
         pipe_out_s.as_str(),
     ]);
     assert_eq!(mismatch.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&mismatch.stderr).contains("differs"),
-        "mismatched pipeline golden must be drift exit 1: {}",
-        String::from_utf8_lossy(&mismatch.stderr)
-    );
+    support::assert_contains(&String::from_utf8_lossy(&mismatch.stderr), "differs");
 
     // Directory at the golden path -> hard I/O exit 2 (pipeline-only split).
     fs::remove_file(&artifact).expect("remove corrupted golden");
@@ -2262,10 +2040,9 @@ pipeline "r4-exit" version 1 {
         "pipeline check with directory golden must be hard-I/O exit 2; stderr: {}",
         String::from_utf8_lossy(&dir_golden.stderr)
     );
-    assert!(
-        String::from_utf8_lossy(&dir_golden.stderr).contains("failed to read golden artifact"),
-        "directory golden must use the Io diagnostic: {}",
-        String::from_utf8_lossy(&dir_golden.stderr)
+    support::assert_contains(
+        &String::from_utf8_lossy(&dir_golden.stderr),
+        "failed to read golden artifact",
     );
 
     // Unreadable golden (mode 000) -> hard I/O exit 2 for a non-root user.
@@ -2312,11 +2089,7 @@ pipeline "r4-exit" version 1 {
             "pipeline {sub} with missing input spec must exit 2; stderr: {}",
             String::from_utf8_lossy(&run.stderr)
         );
-        assert!(
-            String::from_utf8_lossy(&run.stderr).contains("failed to read"),
-            "missing input spec must use the read-error diagnostic: {}",
-            String::from_utf8_lossy(&run.stderr)
-        );
+        support::assert_contains(&String::from_utf8_lossy(&run.stderr), "failed to read");
     }
 
     // Directory as the input spec -> usage/I/O exit 2.
@@ -2587,10 +2360,7 @@ fn r3_cli_missing_spec_and_directory_exit_2_invalid_compile_exit_1() {
             String::from_utf8_lossy(&missing_run.stderr)
         );
         let missing_err = String::from_utf8_lossy(&missing_run.stderr);
-        assert!(
-            missing_err.contains("failed to read"),
-            "missing spec must report a source read failure: {missing_err}"
-        );
+        support::assert_contains(&missing_err, "failed to read");
     }
 
     // Passing a directory as the spec is a hard IO fault -> exit 2.
@@ -2611,10 +2381,7 @@ fn r3_cli_missing_spec_and_directory_exit_2_invalid_compile_exit_1() {
             String::from_utf8_lossy(&dir_run.stderr)
         );
         let dir_err = String::from_utf8_lossy(&dir_run.stderr);
-        assert!(
-            dir_err.contains("failed to read"),
-            "directory spec must map to exit 2 read failure: {dir_err}"
-        );
+        support::assert_contains(&dir_err, "failed to read");
     }
 
     // An existing, readable but invalid spec compiles-fails -> exit 1 for
@@ -2690,10 +2457,9 @@ pipeline "r3-audit-only" version 1 {
         out.display().to_string().as_str(),
     ]);
     assert_eq!(run.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&run.stderr).contains("requires at least one verification stage"),
-        "CLI must surface the forbid_empty_tests error: {}",
-        String::from_utf8_lossy(&run.stderr)
+    support::assert_contains(
+        &String::from_utf8_lossy(&run.stderr),
+        "requires at least one verification stage",
     );
 
     // Control: adding a verification scenario satisfies BOTH flags and compiles,
@@ -2764,7 +2530,7 @@ pipeline "r3-golden-io" version 1 {
     let missing = check();
     assert_eq!(missing.status.code(), Some(1));
     let err = String::from_utf8_lossy(&missing.stderr);
-    assert!(err.contains("drift: missing"), "missing golden: {err}");
+    support::assert_contains(&err, "drift: missing");
 
     // Materialize the golden with a successful compile.
     let compile = run_cli(&[
@@ -2798,10 +2564,7 @@ pipeline "r3-golden-io" version 1 {
     let dir_golden = check();
     assert_eq!(dir_golden.status.code(), Some(2));
     let err = String::from_utf8_lossy(&dir_golden.stderr);
-    assert!(
-        err.contains("failed to read golden artifact"),
-        "directory golden must be a hard I/O exit 2: {err}"
-    );
+    support::assert_contains(&err, "failed to read golden artifact");
     fs::remove_dir(&artifact).expect("remove the directory-at-golden-path");
 }
 
@@ -2869,10 +2632,7 @@ pipeline "r3-unread" version 1 {
     ]);
     assert_eq!(run.status.code(), Some(2));
     let err = String::from_utf8_lossy(&run.stderr);
-    assert!(
-        err.contains("failed to read golden artifact"),
-        "unreadable golden must be a hard I/O exit 2: {err}"
-    );
+    support::assert_contains(&err, "failed to read golden artifact");
 
     let mut perms = fs::metadata(&artifact).expect("stat golden").permissions();
     perms.set_mode(0o644);

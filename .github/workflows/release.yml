@@ -1,0 +1,83 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.asset }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            asset: spawn-dsl-linux-x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            asset: spawn-dsl-linux-aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Package and smoke-test binary
+        run: |
+          set -eu
+          mkdir -p dist
+          cp target/release/spawn-dsl "dist/${{ matrix.asset }}"
+          chmod 0755 "dist/${{ matrix.asset }}"
+          "dist/${{ matrix.asset }}" --help >/dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  publish:
+    name: Verify checksums and publish dual-arch release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate and verify SHA256SUMS
+        working-directory: dist
+        run: |
+          set -eu
+          chmod 0755 spawn-dsl-linux-x86_64 spawn-dsl-linux-aarch64
+          sha256sum spawn-dsl-linux-x86_64 spawn-dsl-linux-aarch64 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" \
+              dist/spawn-dsl-linux-x86_64 \
+              dist/spawn-dsl-linux-aarch64 \
+              dist/SHA256SUMS --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              dist/spawn-dsl-linux-x86_64 \
+              dist/spawn-dsl-linux-aarch64 \
+              dist/SHA256SUMS \
+              --title "$GITHUB_REF_NAME" \
+              --notes "Standalone spawn-dsl $GITHUB_REF_NAME release with native Linux x86_64 and aarch64 binaries. Verify downloads with SHA256SUMS."
+          fi

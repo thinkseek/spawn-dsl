@@ -1,5 +1,8 @@
 #![allow(missing_docs)]
 
+#[macro_use]
+mod support;
+
 use spawn_dsl::fold::compile_fold_spec;
 use spawn_dsl::gate_spec::compile_gate_spec;
 
@@ -47,41 +50,22 @@ protocol TaskLanding version 1 {
 ";
 
     let compiled = compile_fold_spec(spec).expect("valid FoldSpec");
-    assert!(
-        compiled
-            .sql
-            .contains("create type task_landing_verdict as enum")
+    support::assert_contains(&compiled.sql, "create type task_landing_verdict as enum");
+    support::assert_contains(
+        &compiled.sql,
+        "create or replace view task_landing_state as",
     );
-    assert!(
-        compiled
-            .sql
-            .contains("create or replace view task_landing_state as")
+    support::assert_contains(&compiled.rust, "pub enum TaskLandingEvent");
+    support::assert_contains(
+        &compiled.rust,
+        "pub fn apply(&mut self, event: &TaskLandingEvent)",
     );
-    assert!(compiled.rust.contains("pub enum TaskLandingEvent"));
-    assert!(
-        compiled
-            .rust
-            .contains("pub fn apply(&mut self, event: &TaskLandingEvent)")
-    );
-    assert!(
-        compiled
-            .typescript
-            .contains("export type TaskLandingEvent =")
-    );
-    assert!(
-        compiled
-            .typescript
-            .contains("export function isTaskLandingEvent(")
-    );
-    assert!(
-        compiled
-            .typescript
-            .contains("export function defaultLandingView(")
-    );
-    assert!(
-        compiled
-            .typescript
-            .contains("export function applyTaskLandingEvent(")
+    support::assert_contains(&compiled.typescript, "export type TaskLandingEvent =");
+    support::assert_contains(&compiled.typescript, "export function isTaskLandingEvent(");
+    support::assert_contains(&compiled.typescript, "export function defaultLandingView(");
+    support::assert_contains(
+        &compiled.typescript,
+        "export function applyTaskLandingEvent(",
     );
 
     // Buggy FoldSpec: `fold on task_gated` sets `landed = true` before `task_landed`!
@@ -90,10 +74,9 @@ protocol TaskLanding version 1 {
         "set last_verdict = event.verdict;\n        set landed = true;",
     );
     let err = compile_fold_spec(&buggy).expect_err("must reject unrecorded transition");
-    assert!(
-        err.to_string()
-            .contains("causal invariant `no_phantom_land` violated"),
-        "{err}"
+    support::assert_contains(
+        &err.to_string(),
+        "causal invariant `no_phantom_land` violated",
     );
 }
 
@@ -115,52 +98,44 @@ scenario "check-version" ratchet {
     assert!(bundle.ir.flags.ratchet);
     assert!(!bundle.ir.flags.task_only);
     assert_eq!(bundle.ir.steps.len(), 1);
-    assert!(bundle.posix_sh.contains("#!/bin/sh"));
-    assert!(bundle.posix_sh.contains("# rsi: ratchet"));
-    assert!(bundle.posix_sh.contains("export SPAWN_LOG='off'"));
-    assert!(bundle.posix_sh.contains("\"$SPAWN_BIN\" 'version'"));
+    contains_all!(
+        &bundle.posix_sh;
+        "#!/bin/sh", "# rsi: ratchet", "export SPAWN_LOG='off'", "\"$SPAWN_BIN\" 'version'",
+    );
     // R4 F2: `assert_stdout_contains` is a literal full-buffer byte-substring
     // check via `python3 -I` reading the secure mktemp capture files as raw
     // bytes (`needle_bytes in out_bytes`), never `grep -Fq -e` (which treats
     // newlines in the needle as OR patterns and mangles leading-dash / empty /
     // trailing-newline cases) and never command-substitution transport (which
     // strips trailing newlines and caps output at the pipe buffer).
-    assert!(bundle.posix_sh.contains("DSL_CONTAINS_PY="));
-    assert!(
-        bundle
-            .posix_sh
-            .contains("needle = os.environ.get(\"DSL_CONTAINS_NEEDLE\", \"\")")
+    support::assert_contains(&bundle.posix_sh, "DSL_CONTAINS_PY=");
+    support::assert_contains(
+        &bundle.posix_sh,
+        "needle = os.environ.get(\"DSL_CONTAINS_NEEDLE\", \"\")",
     );
-    assert!(bundle.posix_sh.contains("if needle_bytes in out_bytes:"));
-    assert!(bundle.posix_sh.contains("dsl_stdout_contains() {"));
-    assert!(bundle.posix_sh.contains("dsl_stdout_contains 'spawn '"));
-    assert!(!bundle.posix_sh.contains("grep -Fq -e"));
+    contains_all!(
+        &bundle.posix_sh;
+        "if needle_bytes in out_bytes:", "dsl_stdout_contains() {", "dsl_stdout_contains 'spawn '",
+    );
+    support::assert_not_contains(&bundle.posix_sh, "grep -Fq -e");
     // Every Run redirects into a secure mktemp out/err pair; EXIT/INT/TERM
     // traps remove the files, and the Python helper receives the paths as
     // raw-byte argv (no `$(...)` transport of the captured output).
-    assert!(bundle.posix_sh.contains("_dsl_out_file=$(mktemp"));
-    assert!(bundle.posix_sh.contains("_dsl_err_file=$(mktemp"));
-    assert!(bundle.posix_sh.contains("trap '_dsl_cleanup' EXIT"));
-    assert!(
-        bundle
-            .posix_sh
-            .contains("trap '_dsl_cleanup; exit 130' INT")
+    contains_all!(
+        &bundle.posix_sh;
+        "_dsl_out_file=$(mktemp", "_dsl_err_file=$(mktemp", "trap '_dsl_cleanup' EXIT",
     );
-    assert!(
-        bundle
-            .posix_sh
-            .contains("trap '_dsl_cleanup; exit 143' TERM")
-    );
-    assert!(
-        bundle
-            .posix_sh
-            .contains("python3 -I -c \"$DSL_CONTAINS_PY\" \"$_dsl_out_file\" \"$_dsl_err_file\"")
+    support::assert_contains(&bundle.posix_sh, "trap '_dsl_cleanup; exit 130' INT");
+    support::assert_contains(&bundle.posix_sh, "trap '_dsl_cleanup; exit 143' TERM");
+    support::assert_contains(
+        &bundle.posix_sh,
+        "python3 -I -c \"$DSL_CONTAINS_PY\" \"$_dsl_out_file\" \"$_dsl_err_file\"",
     );
 
     // Conflicting ratchet + task_only must fail static check.
     let conflict = src.replace("ratchet", "ratchet task_only");
     let err = compile_gate_spec(&conflict).expect_err("must reject conflicting flags");
-    assert!(err.to_string().contains("cannot declare both"), "{err}");
+    support::assert_contains(&err.to_string(), "cannot declare both");
 
     // Missing assertion must fail static check.
     let no_assert = r#"
@@ -171,7 +146,7 @@ scenario "empty-asserts" {
 }
 "#;
     let err = compile_gate_spec(no_assert).expect_err("must require assertion");
-    assert!(err.to_string().contains("assert_*"), "{err}");
+    support::assert_contains(&err.to_string(), "assert_*");
 }
 
 #[test]

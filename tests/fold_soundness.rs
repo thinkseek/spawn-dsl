@@ -5,6 +5,9 @@
 //! parity markers (simultaneous snapshots, NULL-safe equality, `Option`
 //! wrapping, strict gate helpers, control-char rejection).
 
+#[macro_use]
+mod support;
+
 use spawn_dsl::fold::compile_fold_spec;
 use spawn_dsl::gate_spec::compile_gate_spec;
 
@@ -63,10 +66,7 @@ protocol DupFold version 1 {
 ";
     let err = compile_fold_spec(spec).expect_err("two fold blocks on one event must fail");
     let msg = err.to_string();
-    assert!(
-        msg.contains("duplicate `fold on e1`"),
-        "expected duplicate-fold diagnostic, got: {msg}"
-    );
+    support::assert_contains(&msg, "duplicate `fold on e1`");
 }
 
 #[test]
@@ -86,17 +86,9 @@ protocol DynamicWrite version 1 {
 ";
     let err = compile_fold_spec(spec).expect_err("dynamic guarded-field write must fail");
     let msg = err.to_string();
-    assert!(
-        msg.contains("causal invariant `no_phantom_land` violated"),
-        "missing invariant prefix: {msg}"
-    );
-    assert!(
-        msg.contains("dynamic or non-disjoint"),
-        "expected the conservative dynamic-write diagnostic, got: {msg}"
-    );
-    assert!(
-        msg.contains("fold on gated"),
-        "diagnostic must name the fold: {msg}"
+    contains_all!(
+        &msg;
+        "causal invariant `no_phantom_land` violated", "dynamic or non-disjoint", "fold on gated",
     );
 }
 
@@ -121,8 +113,8 @@ protocol DisjointPhases version 1 {
 }
 ";
     let compiled = compile_fold_spec(spec).expect("disjoint phase constants must be accepted");
-    assert!(compiled.sql.contains("is not distinct from"));
-    assert!(compiled.rust.contains("if *ok {"));
+    support::assert_contains(&compiled.sql, "is not distinct from");
+    support::assert_contains(&compiled.rust, "if *ok {");
 }
 
 #[test]
@@ -143,14 +135,11 @@ protocol EnumViolation version 1 {
     let err =
         compile_fold_spec(spec).expect_err("equal constant write in a non-required fold must fail");
     let msg = err.to_string();
-    assert!(
-        msg.contains("causal invariant `no_phantom` violated"),
-        "{msg}"
-    );
+    support::assert_contains(&msg, "causal invariant `no_phantom` violated");
     // The exact substring asserted by tests/dsl_pipeline.rs for the Bool case.
-    assert!(
-        msg.contains("`fold on gate` transitions `phase` without recording `land`"),
-        "original Matches-path message must be preserved: {msg}"
+    support::assert_contains(
+        &msg,
+        "`fold on gate` transitions `phase` without recording `land`",
     );
 }
 
@@ -162,40 +151,19 @@ fn rust_codegen_emits_prev_snapshot_and_option_some_wrapping() {
     // The mirror assignment RHS reads state.*, so the arm snapshots self.
     // R3 F6: the snapshot uses the collision-free `_dsl_prev` name (the
     // allocator avoids every event-field Rust ident).
-    assert!(
-        rust.contains("let _dsl_prev = self.clone();"),
-        "state-reading assignment must emit a prev snapshot:\n{rust}"
-    );
-    assert!(
-        rust.contains("self.mirrored = _dsl_prev.mirrored && *on;"),
-        "state reads in assignment RHS must reference the snapshot:\n{rust}"
-    );
+    contains_all!(&rust; "let _dsl_prev = self.clone();", "self.mirrored = _dsl_prev.mirrored && *on;",);
 
     // Option<T> state compared with a concrete string literal renders as a
     // pure borrow pair: `label.as_deref() == Some("x")` (no move out of
     // `&mut self`, no `Some("x".to_string())` allocation on the literal side).
-    assert!(
-        rust.contains("if self.label.as_deref() == Some(\"x\") {"),
-        "Option-vs-concrete guard must use as_deref/Some(&lit):\n{rust}"
-    );
+    support::assert_contains(rust, "if self.label.as_deref() == Some(\"x\") {");
 
     // Concrete event string into Option<String> state is wrapped; an explicit
     // optional event field (already Option) is passed through unchanged.
-    assert!(
-        rust.contains("self.last_note = Some(note.clone());"),
-        "concrete event field into Option state must be Some-wrapped:\n{rust}"
-    );
-    assert!(
-        rust.contains("self.label.clone_from(maybe);"),
-        "optional event field must pass through as Option via clone_from:\n{rust}"
-    );
-    assert!(
-        rust.contains("self.mode = *mode;"),
-        "Copy enum event field must be dereferenced:\n{rust}"
-    );
-    assert!(
-        rust.contains("self.tag_list = Some(tags.clone());"),
-        "List event field into Option<List> state must be Some-wrapped:\n{rust}"
+    contains_all!(
+        &rust;
+        "self.last_note = Some(note.clone());", "self.label.clone_from(maybe);", "self.mode = *mode;",
+        "self.tag_list = Some(tags.clone());",
     );
 
     // The shipped specs keep their historical non-wrapped comparisons.
@@ -207,21 +175,9 @@ fn rust_codegen_emits_prev_snapshot_and_option_some_wrapping() {
         .expect("read session_lifecycle.fold"),
     )
     .expect("shipped spec compiles");
-    assert!(
-        shipped
-            .rust
-            .contains("if self.phase == SessionPhase::Working {")
-    );
-    assert!(
-        shipped
-            .rust
-            .contains("if *outcome == StopOutcome::Succeeded {")
-    );
-    assert!(
-        shipped
-            .rust
-            .contains("self.last_stop_outcome = Some(*outcome);")
-    );
+    support::assert_contains(&shipped.rust, "if self.phase == SessionPhase::Working {");
+    support::assert_contains(&shipped.rust, "if *outcome == StopOutcome::Succeeded {");
+    support::assert_contains(&shipped.rust, "self.last_stop_outcome = Some(*outcome);");
 }
 
 #[test]
@@ -230,42 +186,34 @@ fn ts_codegen_emits_optional_fields_validators_and_null_coalescing() {
     let ts = &compiled.typescript;
 
     // Optional keyword field becomes `name?: T | null`.
-    assert!(
-        ts.contains("maybe?: string | null;"),
-        "optional field must be optional-and-nullable in the union:\n{ts}"
-    );
+    support::assert_contains(ts, "maybe?: string | null;");
     // Full per-variant validator with nullable acceptance. R7 P1#2 routes
     // every string leaf through `wireStringOk` (a `typeof === "string"` guard
     // plus NUL / lone-surrogate hygiene) and R7 P1#6 reads wire fields via
     // bracket indexing.
-    assert!(
-        ts.contains("wireStringOk(rec[\"maybe\"])"),
-        "optional string field still gets a string/hygiene check:\n{ts}"
-    );
-    assert!(
-        ts.contains(
-            "(rec[\"maybe\"] === undefined || rec[\"maybe\"] === null || wireStringOk(rec[\"maybe\"]))"
-        ),
-        "optional field validator must accept undefined/null:\n{ts}"
+    contains_all!(
+        &ts;
+        "wireStringOk(rec[\"maybe\"])",
+        "(rec[\"maybe\"] === undefined || rec[\"maybe\"] === null || wireStringOk(rec[\"maybe\"]))",
     );
     // Nullable source flowing into nullable state gets `?? null`.
-    assert!(
-        ts.contains("label: event[\"maybe\"] ?? null,"),
-        "nullable assignment must coalesce undefined to null:\n{ts}"
-    );
+    support::assert_contains(ts, "label: event[\"maybe\"] ?? null,");
     // Enum value-set constant (exported so state-only enums stay used under
     // the web tsconfig `noUnusedLocals`) and includes check.
-    assert!(ts.contains("export const MODE_VALUES: readonly string[] = [\"auto\", \"manual\"];"));
-    assert!(ts.contains("MODE_VALUES.includes(rec[\"mode\"])"));
+    contains_all!(
+        &ts;
+        "export const MODE_VALUES: readonly string[] = [\"auto\", \"manual\"];",
+        "MODE_VALUES.includes(rec[\"mode\"])",
+    );
     // Boolean check and full List element validation.
-    assert!(ts.contains("typeof rec[\"on\"] === \"boolean\""));
-    assert!(ts.contains("tags: globalThis.Array<string> }"));
-    assert!(ts.contains(
-        "globalThis.Array.isArray(rec[\"tags\"]) && rec[\"tags\"].every((item) => wireStringOk(item))"
-    ));
+    contains_all!(
+        &ts;
+        "typeof rec[\"on\"] === \"boolean\"", "tags: globalThis.Array<string> }",
+        "globalThis.Array.isArray(rec[\"tags\"]) && rec[\"tags\"].every((item) => wireStringOk(item))",
+    );
     // List event field into nullable List state passes through (no coalesce:
     // the source is a required array).
-    assert!(ts.contains("tag_list: event[\"tags\"],"));
+    support::assert_contains(ts, "tag_list: event[\"tags\"],");
 }
 
 #[test]
@@ -276,42 +224,52 @@ fn sql_codegen_emits_idempotent_enum_snapshots_and_null_safe_guards() {
     // Idempotent enum creation with E-string literals and a collision-free
     // per-body dollar tag (the parity body contains no user dollar literals
     // → the first candidate `$dsl_0$` is selected for every block).
-    assert!(sql.contains("do $dsl_0$"));
-    assert!(sql.contains("create type codegen_parity_mode as enum (E'auto', E'manual')"));
-    assert!(sql.contains("when duplicate_object then"));
-    assert!(sql.contains("$dsl_0$;"));
+    contains_all!(
+        &sql;
+        "do $dsl_0$", "create type codegen_parity_mode as enum (E'auto', E'manual')",
+        "when duplicate_object then", "$dsl_0$;",
+    );
     // Event log table with the prescribed shape.
-    assert!(sql.contains("create table if not exists codegen_parity_events ("));
-    assert!(sql.contains("seq bigserial primary key"));
-    assert!(sql.contains("payload jsonb not null"));
+    contains_all!(
+        &sql;
+        "create table if not exists codegen_parity_events (", "seq bigserial primary key",
+        "payload jsonb not null",
+    );
     // All OUT columns initialized from defaults.
-    assert!(sql.contains("label := (null)::text;"));
-    assert!(sql.contains("tag_list := (null)::jsonb;"));
-    assert!(sql.contains("mode := (E'auto'::codegen_parity_mode)::codegen_parity_mode;"));
+    contains_all!(
+        &sql;
+        "label := (null)::text;", "tag_list := (null)::jsonb;",
+        "mode := (E'auto'::codegen_parity_mode)::codegen_parity_mode;",
+    );
     // The replay loop row uses the indexed collision-free `_e0` record
     // variable (R4 F5/F6 allocator: never collides with raw state columns).
-    assert!(sql.contains("    _e0 record;"));
-    assert!(sql.contains(
-        "for _e0 in select e.kind as kind, e.payload as payload from codegen_parity_events as e order by e.seq asc loop"
-    ));
+    contains_all!(
+        &sql;
+        "    _e0 record;",
+        "for _e0 in select e.kind as kind, e.payload as payload from codegen_parity_events as e order by e.seq asc loop",
+    );
     // Per-branch whole-state snapshots under deterministic `_p<index>` vars
     // following the state declaration order (label=0, mode=1, last_note=2,
     // mirrored=3, tag_list=4).
-    assert!(sql.contains("_p0 := label;"));
-    assert!(sql.contains("_p4 := tag_list;"));
-    assert!(sql.contains("_p3 := mirrored;"));
+    contains_all!(&sql; "_p0 := label;", "_p4 := tag_list;", "_p3 := mirrored;",);
     // NULL-safe guard with E-string literal and snapshot reads in assignment RHS.
-    assert!(sql.contains("(label is not distinct from E'x')"));
-    assert!(sql.contains("mirrored := (_p3 and (_e0.payload ->> E'on')::boolean);"));
+    contains_all!(
+        &sql;
+        "(label is not distinct from E'x')", "mirrored := (_p3 and (_e0.payload ->> E'on')::boolean);",
+    );
     // Typed JSONB extraction preserving NULL, raw snake key as E-literal.
-    assert!(sql.contains("(_e0.payload ->> E'note')::text"));
-    assert!(sql.contains("(_e0.payload ->> E'mode')::codegen_parity_mode"));
+    contains_all!(
+        &sql;
+        "(_e0.payload ->> E'note')::text", "(_e0.payload ->> E'mode')::codegen_parity_mode",
+    );
     // List fields stay JSONB via `->` and normalize JSON null to SQL NULL with
     // nullif so list comparisons are NULL-safe.
-    assert!(sql.contains("tag_list := nullif((_e0.payload -> E'tags'), E'null'::jsonb);"));
+    support::assert_contains(
+        sql,
+        "tag_list := nullif((_e0.payload -> E'tags'), E'null'::jsonb);",
+    );
     // Single return next and the view.
-    assert!(sql.contains("return next;"));
-    assert!(sql.contains("create or replace view codegen_parity_state as"));
+    contains_all!(&sql; "return next;", "create or replace view codegen_parity_state as",);
 }
 
 #[test]
@@ -324,11 +282,9 @@ fn gate_check_rejects_control_characters_in_name_and_step_labels() {
 }
 "#;
     let err = compile_gate_spec(bad_name).expect_err("newline in scenario name must fail");
-    assert!(
-        err.to_string()
-            .contains("scenario name must not contain newlines or control characters"),
-        "{}",
-        err
+    support::assert_contains(
+        &err.to_string(),
+        "scenario name must not contain newlines or control characters",
     );
 
     let bad_label = r#"scenario "ok-name" {
@@ -339,8 +295,7 @@ fn gate_check_rejects_control_characters_in_name_and_step_labels() {
 }
 "#;
     let err = compile_gate_spec(bad_label).expect_err("tab in step label must fail");
-    assert!(err.to_string().contains("step label"), "{}", err);
-    assert!(err.to_string().contains("control characters"), "{}", err);
+    contains_all!(&err.to_string(); "step label", "control characters",);
 }
 
 #[test]
@@ -357,17 +312,15 @@ scenario "json-probe" {
 "#;
     let bundle = compile_gate_spec(json_gate).expect("json gate compiles");
     let sh = &bundle.posix_sh;
-    assert!(sh.contains("DSL_JSON_ASSERT_PY="));
-    assert!(sh.contains("DSL_JSON_METRIC_PY="));
+    contains_all!(&sh; "DSL_JSON_ASSERT_PY=", "DSL_JSON_METRIC_PY=",);
     // Shared strict path grammar + typed equality (NaN rejected, exact types).
-    assert!(sh.contains("def parse_path(path):"));
-    assert!(sh.contains("def typed_eq(a, b):"));
-    assert!(sh.contains("parse_constant=reject_constant"));
-    assert!(sh.contains("METRIC %s %s=%s"));
-    assert!(sh.contains("dsl_json_assert '$.a.b[0].c' '7'"));
-    assert!(sh.contains("dsl_json_metric 'probe' '$.a.b[0].c'"));
+    contains_all!(
+        &sh;
+        "def parse_path(path):", "def typed_eq(a, b):", "parse_constant=reject_constant", "METRIC %s %s=%s",
+        "dsl_json_assert '$.a.b[0].c' '7'", "dsl_json_metric 'probe' '$.a.b[0].c'",
+    );
     // A python-only gate must not require SPAWN_BIN.
-    assert!(!sh.contains("SPAWN_BIN"));
+    support::assert_not_contains(sh, "SPAWN_BIN");
     // The IR keeps the statements.
     assert_eq!(bundle.ir.steps.len(), 1);
     assert!(bundle.ir.steps[0].stmts.len() >= 4);
@@ -383,15 +336,12 @@ scenario "tick-probe" {
 "#;
     let tick = compile_gate_spec(tick_gate).expect("tick gate compiles");
     let tsh = &tick.posix_sh;
-    assert!(tsh.contains("[ -x \"${SPAWN_BIN:-}\" ] || exit 2"));
-    assert!(tsh.contains("dsl_tick_until()"));
+    contains_all!(&tsh; "[ -x \"${SPAWN_BIN:-}\" ] || exit 2", "dsl_tick_until()",);
     // Monotonic deadline with per-call clamped subprocess timeouts (the R1
     // Seed timing observation: wall clock, not `date +%s` arithmetic).
-    assert!(tsh.contains("time.monotonic()"));
-    assert!(tsh.contains("deadline = time.monotonic() + timeout_s"));
-    assert!(tsh.contains("timed out after"));
+    contains_all!(&tsh; "time.monotonic()", "deadline = time.monotonic() + timeout_s", "timed out after",);
     // New 3-arg helper form carries the optional session (empty here).
-    assert!(tsh.contains("dsl_tick_until 'completed' 2 '' || exit 1"));
+    support::assert_contains(tsh, "dsl_tick_until 'completed' 2 '' || exit 1");
 }
 
 #[test]
@@ -402,19 +352,13 @@ fn repo_json_metric_gate_is_present_and_compiles() {
     let bundle = compile_gate_spec(&src).expect("repo check-json-metric.gate compiles");
     // The metric names/paths are wired through the helper calls (the
     // `METRIC <name> <key>=<value>` line is produced at runtime by Python).
-    assert!(
-        bundle
-            .posix_sh
-            .contains("dsl_json_metric 'json_score' '$.score'")
+    support::assert_contains(&bundle.posix_sh, "dsl_json_metric 'json_score' '$.score'");
+    support::assert_contains(
+        &bundle.posix_sh,
+        "dsl_json_metric 'json_item_id' '$.items[0].id'",
     );
-    assert!(
-        bundle
-            .posix_sh
-            .contains("dsl_json_metric 'json_item_id' '$.items[0].id'")
-    );
-    assert!(
-        bundle
-            .posix_sh
-            .contains("dsl_json_assert '$.items[0].name' 'alpha'")
+    support::assert_contains(
+        &bundle.posix_sh,
+        "dsl_json_assert '$.items[0].name' 'alpha'",
     );
 }
