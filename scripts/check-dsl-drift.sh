@@ -2,28 +2,24 @@
 # check-dsl-drift.sh — zero-drift gate for the spawn-dsl FoldSpec/GateSpec
 # compiler (#387, R2 P1-6).
 #
-# The source root is the caller's current working directory (`$PWD`), NOT the
-# directory containing this script. RSI invokes this harness as
-# `sh /controller/.../check-dsl-drift.sh` with `$PWD` set to the candidate
-# tree under test; the script may also be copied elsewhere and invoked by
-# absolute path. It must never `cd` via `$0`, because a copied script would
-# resolve the wrong repository root.
+# The standalone repository root is derived from this script's location, so
+# the harness can be invoked from any working directory.
 #
-# Every spec under $PWD/specs/folds, $PWD/specs/gates, and
-# $PWD/specs/pipelines is compiled into a fresh temporary directory with the
-# locked spawn-dsl CLI. The generated artifacts must be byte-for-byte identical
-# to the committed copies under specs/generated (and the FoldSpec TypeScript
-# must additionally match web/src/generated/folds). Pipeline IR is additionally
-# verified through the `pipeline check` zero-drift subcommand. Generated POSIX
-# shell scripts and the specs/pipelines/plugins fixtures pass `sh -n` and
-# `shellcheck -S error`. The self-contained JSON assertion/metric gate is
-# executed; the SPAWN_BIN-backed version gate runs only when an executable
-# SPAWN_BIN is provided.
+# Every spec under $ROOT/specs/folds, $ROOT/specs/gates, and
+# $ROOT/specs/pipelines is compiled into a fresh temporary directory with the
+# locked spawn-dsl CLI. Generated artifacts must be byte-for-byte identical to
+# the committed copies under specs/generated. If SPAWN_WEB_GENERATED_DIR is
+# explicitly supplied, FoldSpec TypeScript is also compared with that downstream
+# directory; no such path is required by this standalone repository. Pipeline
+# IR is verified through `pipeline check`. Generated POSIX shell scripts and the
+# pipeline plugin fixtures pass `sh -n` and, when available, shellcheck -S error.
+# The self-contained JSON assertion/metric gate is executed. The optional
+# SPAWN_BIN-backed version gate runs only when an executable SPAWN_BIN is given.
 set -eu
 
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/n252-dsl-drift.XXXXXX")
 cleanup() {
-    rm -rf "$TMP_DIR"
+    python3 -I -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$TMP_DIR"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -34,21 +30,18 @@ die() {
     exit 1
 }
 
-# The candidate workspace is the caller's PWD. Validate the layout before
-# touching anything so a mis-invocation fails with an actionable message.
-ROOT=$PWD
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 if [ ! -f "$ROOT/Cargo.toml" ] \
     || [ ! -d "$ROOT/specs/folds" ] \
     || [ ! -d "$ROOT/specs/gates" ] \
     || [ ! -d "$ROOT/specs/pipelines" ]; then
-    die "PWD=$ROOT is not a spawn workspace root (need Cargo.toml, specs/folds, specs/gates, specs/pipelines); invoke check-dsl-drift.sh with the candidate tree as \$PWD"
+    die "ROOT=$ROOT is not a spawn-dsl repository root (need Cargo.toml, specs/folds, specs/gates, specs/pipelines)"
 fi
 
-# Compile one spec with the locked, offline spawn-dsl binary. All arguments
-# after `--` are passed verbatim to the CLI (fold|gate compile <spec> ...).
-# Cargo discovers the workspace from the current directory, which stays ROOT.
+# Compile one spec with the locked CLI. All arguments after `--` are passed
+# verbatim to the fold|gate|pipeline compiler.
 dsl() {
-    cargo run --offline --locked --quiet -p spawn-dsl -- "$@"
+    cargo run --manifest-path "$ROOT/Cargo.toml" --locked --quiet -- "$@"
 }
 
 fold_count=0
@@ -60,11 +53,14 @@ for spec in "$ROOT"/specs/folds/*.fold; do
         generated="$TMP_DIR/folds/$stem.$ext"
         committed="$ROOT/specs/generated/folds/$stem.$ext"
         if ! cmp -s "$generated" "$committed"; then
-            die "FoldSpec drift: $committed differs from compiling $spec; regenerate with: cargo run --offline --locked -p spawn-dsl -- fold compile $spec --out-dir $ROOT/specs/generated/folds"
+            die "FoldSpec drift: $committed differs from compiling $spec; regenerate with: cargo run --locked -- fold compile $spec --out-dir $ROOT/specs/generated/folds"
         fi
     done
-    if ! cmp -s "$TMP_DIR/folds/$stem.ts" "$ROOT/web/src/generated/folds/$stem.ts"; then
-        die "web TS drift: $ROOT/web/src/generated/folds/$stem.ts differs from compiling $spec; copy the generated .ts byte-for-byte into web/src/generated/folds/"
+    if [ -n "${SPAWN_WEB_GENERATED_DIR:-}" ]; then
+        web_ts="$SPAWN_WEB_GENERATED_DIR/$stem.ts"
+        if ! cmp -s "$TMP_DIR/folds/$stem.ts" "$web_ts"; then
+            die "downstream web TS drift: $web_ts differs from compiling $spec"
+        fi
     fi
     fold_count=$((fold_count + 1))
 done
@@ -78,7 +74,7 @@ for spec in "$ROOT"/specs/gates/*.gate; do
         generated="$TMP_DIR/gates/$stem.$ext"
         committed="$ROOT/specs/generated/gates/$stem.$ext"
         if ! cmp -s "$generated" "$committed"; then
-            die "GateSpec drift: $committed differs from compiling $spec; regenerate with: cargo run --offline --locked -p spawn-dsl -- gate compile $spec --out-dir $ROOT/specs/generated/gates"
+            die "GateSpec drift: $committed differs from compiling $spec; regenerate with: cargo run --locked -- gate compile $spec --out-dir $ROOT/specs/generated/gates"
         fi
     done
     gate_count=$((gate_count + 1))
@@ -148,7 +144,7 @@ for spec in "$PIPELINE_SRC_DIR"/* "$PIPELINE_SRC_DIR"/.*; do
     generated="$TMP_DIR/pipelines/$stem.ir.json"
     committed="$PIPELINE_GEN_DIR/$stem.ir.json"
     if ! cmp -s "$generated" "$committed"; then
-        die "Pipeline IR drift: $committed differs from compiling $spec; regenerate with: cargo run --offline --locked -p spawn-dsl -- pipeline compile $spec --out-dir $PIPELINE_GEN_DIR"
+        die "Pipeline IR drift: $committed differs from compiling $spec; regenerate with: cargo run --locked -- pipeline compile $spec --out-dir $PIPELINE_GEN_DIR"
     fi
     # The check subcommand must independently agree with the committed golden.
     dsl pipeline check "$spec" --out-dir "$PIPELINE_GEN_DIR" >/dev/null \
@@ -231,7 +227,7 @@ done
 
 # ShellCheck error-level sweep when the tool is available in the environment.
 if command -v shellcheck >/dev/null 2>&1; then
-    shellcheck -S error "$ROOT/rsi/scenarios/check-dsl-drift.sh" \
+    shellcheck -S error "$ROOT/scripts/check-dsl-drift.sh" \
         "$ROOT"/specs/generated/gates/*.sh \
         "$ROOT"/specs/pipelines/plugins/*.sh \
         || die "shellcheck -S error reported findings in the drift harness, generated gates, or pipeline plugin fixtures"

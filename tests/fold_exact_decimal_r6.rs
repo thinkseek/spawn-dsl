@@ -23,6 +23,9 @@
 //!    (`expected a JSON object`), duplicate keys are last-wins, and the
 //!    pinned `missing field \`…\`` diagnostics survive.
 
+#[macro_use]
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -121,208 +124,178 @@ fn assert_bad_tokens_rejected(payload: impl Fn(&str) -> String, site: &str) {
         let err = parse_event(&json).err().unwrap_or_else(|| {
             panic!("{site}: bad token `{token}` must be rejected; payload {json}")
         });
-        assert!(
-            err.contains("safe-integer range"),
-            "{site}: bad token `{token}` error must name safe-integer range, got: {err}"
-        );
+        support::assert_contains(&err, "safe-integer range");
     }
 }
 
-#[test]
-fn r6_scalar_int_exact_tokens_at_work_start_task_id() {
-    for (token, want) in GOOD_TOKENS {
-        let json = format!(
-            r#"{{"kind":"workStarted","taskId":{token},"workLabel":"w","altLabel":null,"tags":[]}}"#
-        );
-        let ev = parse_event(&json)
-            .unwrap_or_else(|err| panic!("good token `{token}` must decode: {err}"));
-        match ev {
-            r1::R1WireEdgeEvent::WorkStarted { task_id, .. } => {
-                assert_eq!(task_id, *want, "token `{token}` canonical value");
-                if *token == "-0.0" {
-                    assert!(task_id >= 0, "-0.0 must canonicalize to +0");
-                }
-            }
-            other => panic!("expected WorkStarted, got {other:?}"),
+#[derive(Clone, Copy)]
+enum IntContainer {
+    Scalar,
+    List,
+    Grid,
+}
+
+impl IntContainer {
+    fn expected(self, want: i64) -> serde_json::Value {
+        match self {
+            Self::Scalar => serde_json::json!(want),
+            Self::List => serde_json::json!([want]),
+            Self::Grid => serde_json::json!([[want]]),
         }
     }
-    assert_bad_tokens_rejected(
-        |token| {
-            format!(
-                r#"{{"kind":"workStarted","taskId":{token},"workLabel":"w","altLabel":null,"tags":[]}}"#
-            )
-        },
-        "scalar Int (workStarted.taskId)",
-    );
 }
 
-#[test]
-fn r6_scalar_int_exact_tokens_at_keyword_self() {
+struct IntShape {
+    site: &'static str,
+    kind: &'static str,
+    field: &'static str,
+    container: IntContainer,
+    template: &'static str,
+}
+
+const INT_SHAPES: &[IntShape] = &[
+    IntShape {
+        site: "scalar Int (workStarted.taskId)",
+        kind: "workStarted",
+        field: "/taskId",
+        container: IntContainer::Scalar,
+        template: r#"{"kind":"workStarted","taskId":__TOKEN__,"workLabel":"w","altLabel":null,"tags":[]}"#,
+    },
     // The keyword-mapped `self_: i64` site must route through the same proof.
-    let json = r#"{"kind":"keywordProbe","self":9007199254740991.0,"gen":"g"}"#;
-    match parse_event(json).expect("keywordProbe MAX decodes") {
-        r1::R1WireEdgeEvent::KeywordProbe { self_, r#gen } => {
-            assert_eq!(self_, 9_007_199_254_740_991);
-            assert_eq!(r#gen, "g");
-        }
-        other => panic!("expected KeywordProbe, got {other:?}"),
-    }
-    assert_bad_tokens_rejected(
-        |token| format!(r#"{{"kind":"keywordProbe","self":{token},"gen":"g"}}"#),
-        "scalar Int keyword (keywordProbe.self)",
-    );
-}
-
-#[test]
-fn r6_option_int_exact_tokens_at_maybe_count_and_maybe() {
-    for (token, want) in GOOD_TOKENS {
-        let json = format!(
-            r#"{{"kind":"intListProbe","nums":[1],"when_ms":1,"maybe_ms":null,"maybe_count":{token},"stamps":[]}}"#
-        );
-        match parse_event(&json).unwrap_or_else(|err| panic!("good token `{token}`: {err}")) {
-            r1::R1WireEdgeEvent::IntListProbe { maybe_count, .. } => {
-                assert_eq!(maybe_count, Some(*want), "maybe_count token `{token}`");
-            }
-            other => panic!("expected IntListProbe, got {other:?}"),
-        }
-    }
-    // Explicit JSON null is the Option::None spelling.
-    let json = r#"{"kind":"intListProbe","nums":[1],"when_ms":1,"maybe_ms":null,"maybe_count":null,"stamps":[]}"#;
-    match parse_event(json).expect("null maybe_count decodes") {
-        r1::R1WireEdgeEvent::IntListProbe { maybe_count, .. } => assert_eq!(maybe_count, None),
-        other => panic!("expected IntListProbe, got {other:?}"),
-    }
-    assert_bad_tokens_rejected(
-        |token| {
-            format!(
-                r#"{{"kind":"intListProbe","nums":[1],"when_ms":1,"maybe_ms":null,"maybe_count":{token},"stamps":[]}}"#
-            )
-        },
-        "Option<Int> (intListProbe.maybe_count)",
-    );
-
+    IntShape {
+        site: "scalar Int keyword (keywordProbe.self)",
+        kind: "keywordProbe",
+        field: "/self",
+        container: IntContainer::Scalar,
+        template: r#"{"kind":"keywordProbe","self":__TOKEN__,"gen":"g"}"#,
+    },
+    IntShape {
+        site: "Option<Int> (intListProbe.maybe_count)",
+        kind: "intListProbe",
+        field: "/maybe_count",
+        container: IntContainer::Scalar,
+        template: r#"{"kind":"intListProbe","nums":[1],"when_ms":1,"maybe_ms":null,"maybe_count":__TOKEN__,"stamps":[]}"#,
+    },
     // The second required explicit Option<Int> site (unfoldedProbe.maybe).
-    let json = r#"{"kind":"unfoldedProbe","task_id":1,"grid":[],"maybe":9007199254740991.0}"#;
-    match parse_event(json).expect("unfolded maybe MAX decodes") {
-        r1::R1WireEdgeEvent::UnfoldedProbe { maybe, .. } => {
-            assert_eq!(maybe, Some(9_007_199_254_740_991));
-        }
-        other => panic!("expected UnfoldedProbe, got {other:?}"),
-    }
-    assert_bad_tokens_rejected(
-        |token| format!(r#"{{"kind":"unfoldedProbe","task_id":1,"grid":[],"maybe":{token}}}"#),
-        "Option<Int> (unfoldedProbe.maybe)",
-    );
-}
-
-#[test]
-fn r6_list_int_exact_tokens_at_nums() {
-    for (token, want) in GOOD_TOKENS {
-        let json = format!(
-            r#"{{"kind":"intListProbe","nums":[{token}],"when_ms":1,"maybe_ms":null,"maybe_count":0,"stamps":[]}}"#
-        );
-        match parse_event(&json).unwrap_or_else(|err| panic!("good list token `{token}`: {err}")) {
-            r1::R1WireEdgeEvent::IntListProbe { nums, .. } => {
-                assert_eq!(nums, vec![*want], "nums token `{token}`");
-            }
-            other => panic!("expected IntListProbe, got {other:?}"),
-        }
-    }
-    let mixed = r#"{"kind":"intListProbe","nums":[9007199254740991.0,100e-2,1.5e1,-0.0,0e999999999],"when_ms":1,"maybe_ms":null,"maybe_count":0,"stamps":[]}"#;
-    match parse_event(mixed).expect("mixed exact list decodes") {
-        r1::R1WireEdgeEvent::IntListProbe { nums, .. } => {
-            assert_eq!(nums, vec![9_007_199_254_740_991, 1, 15, 0, 0]);
-        }
-        other => panic!("expected IntListProbe, got {other:?}"),
-    }
-    assert_bad_tokens_rejected(
-        |token| {
-            format!(
-                r#"{{"kind":"intListProbe","nums":[{token}],"when_ms":1,"maybe_ms":null,"maybe_count":0,"stamps":[]}}"#
-            )
-        },
-        "List<Int> (intListProbe.nums)",
-    );
-}
-
-#[test]
-fn r6_list_option_int_exact_tokens_at_opt_elems() {
-    for (token, want) in GOOD_TOKENS {
-        let json =
-            format!(r#"{{"kind":"nestedProbe","grid":[],"opt_elems":[{token}],"phases":[]}}"#);
-        match parse_event(&json).unwrap_or_else(|err| panic!("good opt-elem `{token}`: {err}")) {
-            r1::R1WireEdgeEvent::NestedProbe { opt_elems, .. } => {
-                assert_eq!(opt_elems, vec![Some(*want)], "opt_elems token `{token}`");
-            }
-            other => panic!("expected NestedProbe, got {other:?}"),
-        }
-    }
-    let json = r#"{"kind":"nestedProbe","grid":[],"opt_elems":[null,-0.0,100e-2],"phases":[]}"#;
-    match parse_event(json).expect("mixed List<Option<Int>> decodes") {
-        r1::R1WireEdgeEvent::NestedProbe { opt_elems, .. } => {
-            assert_eq!(opt_elems, vec![None, Some(0), Some(1)]);
-        }
-        other => panic!("expected NestedProbe, got {other:?}"),
-    }
-    assert_bad_tokens_rejected(
-        |token| format!(r#"{{"kind":"nestedProbe","grid":[],"opt_elems":[{token}],"phases":[]}}"#),
-        "List<Option<Int>> (nestedProbe.opt_elems)",
-    );
-}
-
-#[test]
-fn r6_list_list_int_exact_tokens_at_grid() {
-    for (token, want) in GOOD_TOKENS {
-        let json =
-            format!(r#"{{"kind":"nestedProbe","grid":[[{token}]],"opt_elems":[],"phases":[]}}"#);
-        match parse_event(&json).unwrap_or_else(|err| panic!("good grid token `{token}`: {err}")) {
-            r1::R1WireEdgeEvent::NestedProbe { grid, .. } => {
-                assert_eq!(grid, vec![vec![*want]], "grid token `{token}`");
-            }
-            other => panic!("expected NestedProbe, got {other:?}"),
-        }
-    }
-    let json =
-        r#"{"kind":"nestedProbe","grid":[[100e-2,1.5e1],[-0.0,0e0]],"opt_elems":[],"phases":[]}"#;
-    match parse_event(json).expect("nested grid decodes") {
-        r1::R1WireEdgeEvent::NestedProbe { grid, .. } => {
-            assert_eq!(grid, vec![vec![1, 15], vec![0, 0]]);
-        }
-        other => panic!("expected NestedProbe, got {other:?}"),
-    }
-    assert_bad_tokens_rejected(
-        |token| {
-            format!(r#"{{"kind":"nestedProbe","grid":[[{token}]],"opt_elems":[],"phases":[]}}"#)
-        },
-        "List<List<Int>> (nestedProbe.grid)",
-    );
+    IntShape {
+        site: "Option<Int> (unfoldedProbe.maybe)",
+        kind: "unfoldedProbe",
+        field: "/maybe",
+        container: IntContainer::Scalar,
+        template: r#"{"kind":"unfoldedProbe","task_id":1,"grid":[],"maybe":__TOKEN__}"#,
+    },
+    IntShape {
+        site: "List<Int> (intListProbe.nums)",
+        kind: "intListProbe",
+        field: "/nums",
+        container: IntContainer::List,
+        template: r#"{"kind":"intListProbe","nums":[__TOKEN__],"when_ms":1,"maybe_ms":null,"maybe_count":0,"stamps":[]}"#,
+    },
+    IntShape {
+        site: "List<Option<Int>> (nestedProbe.opt_elems)",
+        kind: "nestedProbe",
+        field: "/opt_elems",
+        container: IntContainer::List,
+        template: r#"{"kind":"nestedProbe","grid":[],"opt_elems":[__TOKEN__],"phases":[]}"#,
+    },
+    IntShape {
+        site: "List<List<Int>> (nestedProbe.grid)",
+        kind: "nestedProbe",
+        field: "/grid",
+        container: IntContainer::Grid,
+        template: r#"{"kind":"nestedProbe","grid":[[__TOKEN__]],"opt_elems":[],"phases":[]}"#,
+    },
     // The same shape on unfoldedProbe.grid with its required companions.
-    assert_bad_tokens_rejected(
-        |token| format!(r#"{{"kind":"unfoldedProbe","task_id":1,"grid":[[{token}]],"maybe":0}}"#),
-        "List<List<Int>> (unfoldedProbe.grid)",
-    );
+    IntShape {
+        site: "List<List<Int>> (unfoldedProbe.grid)",
+        kind: "unfoldedProbe",
+        field: "/grid",
+        container: IntContainer::Grid,
+        template: r#"{"kind":"unfoldedProbe","task_id":1,"grid":[[__TOKEN__]],"maybe":0}"#,
+    },
+    IntShape {
+        site: "Option<List<Int>> (optListProbe.maybe_nums)",
+        kind: "optListProbe",
+        field: "/maybe_nums",
+        container: IntContainer::List,
+        template: r#"{"kind":"optListProbe","maybe_nums":[__TOKEN__]}"#,
+    },
+];
+
+#[test]
+fn r6_exact_tokens_at_every_integer_shape() {
+    for shape in INT_SHAPES {
+        let payload = |token: &str| shape.template.replace("__TOKEN__", token);
+        for (token, want) in GOOD_TOKENS {
+            let json = payload(token);
+            let event = parse_event(&json).unwrap_or_else(|err| {
+                panic!("{}: good token `{token}` must decode: {err}", shape.site)
+            });
+            let value = serde_json::to_value(event).expect("serialize decoded event");
+            assert_eq!(value["kind"], shape.kind, "{}", shape.site);
+            let expected = shape.container.expected(*want);
+            assert_eq!(
+                value.pointer(shape.field),
+                Some(&expected),
+                "{}: token `{token}` canonical value",
+                shape.site,
+            );
+            if shape.field == "/self" {
+                assert_eq!(value["gen"], "g", "{}: unchanged gen field", shape.site);
+            }
+        }
+        assert_bad_tokens_rejected(payload, shape.site);
+    }
 }
 
 #[test]
-fn r6_option_list_int_exact_tokens_at_maybe_nums() {
-    for (token, want) in GOOD_TOKENS {
-        let json = format!(r#"{{"kind":"optListProbe","maybe_nums":[{token}]}}"#);
-        match parse_event(&json).unwrap_or_else(|err| panic!("good maybe_nums `{token}`: {err}")) {
-            r1::R1WireEdgeEvent::OptListProbe { maybe_nums } => {
-                assert_eq!(maybe_nums, Some(vec![*want]), "maybe_nums token `{token}`");
-            }
-            other => panic!("expected OptListProbe, got {other:?}"),
-        }
+fn r6_null_options_and_mixed_exact_lists_keep_their_shape() {
+    // Explicit JSON null is the Option::None spelling.
+    for (json, pointer) in [
+        (
+            r#"{"kind":"intListProbe","nums":[1],"when_ms":1,"maybe_ms":null,"maybe_count":null,"stamps":[]}"#,
+            "/maybe_count",
+        ),
+        (
+            r#"{"kind":"optListProbe","maybe_nums":null}"#,
+            "/maybe_nums",
+        ),
+    ] {
+        let event = parse_event(json).expect("explicit null Option decodes");
+        let value = serde_json::to_value(event).expect("serialize decoded event");
+        assert!(
+            value
+                .pointer(pointer)
+                .expect("Option field exists")
+                .is_null()
+        );
     }
-    let json = r#"{"kind":"optListProbe","maybe_nums":null}"#;
-    match parse_event(json).expect("null maybe_nums decodes") {
-        r1::R1WireEdgeEvent::OptListProbe { maybe_nums } => assert_eq!(maybe_nums, None),
-        other => panic!("expected OptListProbe, got {other:?}"),
+
+    for (json, pointer, expected) in [
+        (
+            r#"{"kind":"intListProbe","nums":[9007199254740991.0,100e-2,1.5e1,-0.0,0e999999999],"when_ms":1,"maybe_ms":null,"maybe_count":0,"stamps":[]}"#,
+            "/nums",
+            serde_json::json!([9_007_199_254_740_991_i64, 1, 15, 0, 0]),
+        ),
+        (
+            r#"{"kind":"nestedProbe","grid":[],"opt_elems":[null,-0.0,100e-2],"phases":[]}"#,
+            "/opt_elems",
+            serde_json::json!([null, 0, 1]),
+        ),
+        (
+            r#"{"kind":"nestedProbe","grid":[[100e-2,1.5e1],[-0.0,0e0]],"opt_elems":[],"phases":[]}"#,
+            "/grid",
+            serde_json::json!([[1, 15], [0, 0]]),
+        ),
+    ] {
+        let event = parse_event(json).expect("mixed exact list decodes");
+        let value = serde_json::to_value(event).expect("serialize decoded event");
+        assert_eq!(
+            value.pointer(pointer),
+            Some(&expected),
+            "mixed list at {pointer}"
+        );
     }
-    assert_bad_tokens_rejected(
-        |token| format!(r#"{{"kind":"optListProbe","maybe_nums":[{token}]}}"#),
-        "Option<List<Int>> (optListProbe.maybe_nums)",
-    );
 }
 
 #[test]
@@ -332,10 +305,7 @@ fn r6_non_object_roots_rejected_with_expecting_text() {
         let err = parse_event(root)
             .err()
             .unwrap_or_else(|| panic!("array root `{root}` must be rejected"));
-        assert!(
-            err.contains("expected a JSON object"),
-            "array root `{root}` error must carry the visitor expecting text, got: {err}"
-        );
+        support::assert_contains(&err, "expected a JSON object");
     }
     // Scalar/null roots hit the same expecting message via the default Visitor
     // methods (the generated visitor only overrides visit_map).
@@ -343,10 +313,7 @@ fn r6_non_object_roots_rejected_with_expecting_text() {
         let err = parse_event(root)
             .err()
             .unwrap_or_else(|| panic!("scalar root `{root}` must be rejected"));
-        assert!(
-            err.contains("expected a JSON object"),
-            "scalar root `{root}` error must carry expecting text, got: {err}"
-        );
+        support::assert_contains(&err, "expected a JSON object");
     }
 }
 
@@ -454,28 +421,12 @@ fn r7_generated_artifacts_have_r7_markers_and_zero_top_level_use() {
 
         // R7 canonical kit markers (event kit unsuffixed; the per-state kit
         // is an allocator-suffixed duplicate such as `dsl_r7_pg_number_ok_0`).
-        assert!(
-            src.contains("fn dsl_r7_pg_number_ok("),
-            "{label}: missing R7 PG admission predicate"
-        );
-        assert!(
-            src.contains("fn dsl_r7_wire_scan("),
-            "{label}: missing R7 whole-document wire scan"
-        );
-        assert!(
-            src.contains("fn dsl_r7_exact_int("),
-            "{label}: missing R7 exact-int decoder (int family present)"
-        );
-        assert!(
-            src.contains("::serde_json::value::RawValue"),
-            "{label}: missing RawValue buffer kit"
-        );
-        assert!(
-            src.contains(
-                "::std::collections::BTreeMap<::std::string::String, \
-                 ::std::boxed::Box<::serde_json::value::RawValue>>"
-            ),
-            "{label}: missing fully-qualified field buffer map"
+        contains_all!(
+            &src;
+            "fn dsl_r7_pg_number_ok(", "fn dsl_r7_wire_scan(", "fn dsl_r7_exact_int(",
+            "::serde_json::value::RawValue",
+            "::std::collections::BTreeMap<::std::string::String, \
+                 ::std::boxed::Box<::serde_json::value::RawValue>>",
         );
         for visitor in *visitors {
             assert!(src.contains(visitor), "{label}: missing {visitor}");
@@ -713,10 +664,7 @@ fn r7_pg_numeric_limits_predicate_runs_before_safe_integer() {
         let err = parse_event(&work_started_raw(token))
             .err()
             .unwrap_or_else(|| panic!("PG-reject token `{token}` must fail"));
-        assert!(
-            err.contains("exceeds the PostgreSQL numeric limits"),
-            "token `{token}`: {err}"
-        );
+        support::assert_contains(&err, "exceeds the PostgreSQL numeric limits");
         assert!(
             err.contains(suffix),
             "token `{token}` expected suffix {suffix:?} in: {err}"
@@ -727,10 +675,7 @@ fn r7_pg_numeric_limits_predicate_runs_before_safe_integer() {
     // rejected by the saturating-cap predicate without quadratic growth.
     let big = format!("1{}e-1000001", "0".repeat(1_000_000));
     let err = parse_event(&work_started_raw(&big)).unwrap_err();
-    assert!(
-        err.contains("PostgreSQL numeric limits"),
-        "big1m token: {err}"
-    );
+    support::assert_contains(&err, "PostgreSQL numeric limits");
 
     // The PG boundary zero (`dscale == 16383`) is accepted and canonical.
     let ev = parse_event(&work_started_raw("0e-16383")).expect("0e-16383 is the PG boundary");
@@ -742,10 +687,7 @@ fn r7_pg_numeric_limits_predicate_runs_before_safe_integer() {
     // `1e131071` passes the PG weight gate (weight 32767) but must die at the
     // second-stage safe-integer proof.
     let err = parse_event(&work_started_raw("1e131071")).unwrap_err();
-    assert!(
-        err.contains("safe-integer range"),
-        "1e131071 should reach stage two: {err}"
-    );
+    support::assert_contains(&err, "safe-integer range");
 
     // The four R6 BAD_TOKENS are PG-admissible and still rejected by the
     // exact safe-integer proof at every scalar site (helper covers all).
@@ -754,10 +696,7 @@ fn r7_pg_numeric_limits_predicate_runs_before_safe_integer() {
     // Whole-document scan: an extreme number inside an ignored value of a
     // fieldless event is still caught (the RawValue scan runs per buffer).
     let err = parse_event(r#"{"kind":"clearLabel","ignored":0e-16384}"#).unwrap_err();
-    assert!(
-        err.contains("PostgreSQL numeric limits"),
-        "ignored-value scan: {err}"
-    );
+    support::assert_contains(&err, "PostgreSQL numeric limits");
 }
 
 #[test]
@@ -782,14 +721,11 @@ fn r8_giant_leading_zeros_exponent_1000001_decodes_to_ten() {
 fn r7_wire_string_hygiene_surrogates_and_nul() {
     // P1#2: escaped NUL inside a string literal gets the R7 diagnostic.
     let err = parse_event(r#"{"kind":"relabel","newLabel":"a\u0000b"}"#).unwrap_err();
-    assert!(err.contains("NUL character"), "escaped NUL string: {err}");
+    support::assert_contains(&err, "NUL character");
 
     // Escaped NUL in an object key is checked explicitly.
     let err = parse_event(r#"{"kind":"clearLabel","a\u0000b":1}"#).unwrap_err();
-    assert!(
-        err.contains("NUL character in JSON object key"),
-        "escaped NUL key: {err}"
-    );
+    support::assert_contains(&err, "NUL character in JSON object key");
 
     // A literal NUL byte is fail-closed via serde_json's control-char check
     // or the R7 scanner.
@@ -837,10 +773,7 @@ fn r7_three_state_structs_manual_deserialize_matrix() {
     let bad_scale = json.replacen("\"count\":0", "\"count\":0e-16384", 1);
     assert_ne!(bad_scale, json, "mutation must apply");
     let err = serde_json::from_str::<r1::WireBoard>(&bad_scale).unwrap_err();
-    assert!(
-        err.to_string().contains("PostgreSQL numeric limits"),
-        "WireBoard PG: {err}"
-    );
+    support::assert_contains(&err.to_string(), "PostgreSQL numeric limits");
 
     let boundary: r1::WireBoard =
         serde_json::from_str(&json.replacen("\"count\":0", "\"count\":0e-16383", 1))
@@ -858,10 +791,7 @@ fn r7_three_state_structs_manual_deserialize_matrix() {
         1,
     ))
     .unwrap_err();
-    assert!(
-        over_safe.to_string().contains("safe-integer range"),
-        "WireBoard safe-int: {over_safe}"
-    );
+    support::assert_contains(&over_safe.to_string(), "safe-integer range");
 
     // Every state field is required: removing `count` yields the pinned
     // missing-field diagnostic.
@@ -872,10 +802,7 @@ fn r7_three_state_structs_manual_deserialize_matrix() {
         .expect("default JSON contains the count pair");
     stripped.replace_range(start..start + count_pair.len(), "");
     let err = serde_json::from_str::<r1::WireBoard>(&stripped).unwrap_err();
-    assert!(
-        err.to_string().contains("missing field `count`"),
-        "WireBoard missing: {err}"
-    );
+    support::assert_contains(&err.to_string(), "missing field `count`");
 
     // A state deserialized through the manual visitor still drives apply.
     let mut parsed_board: r1::WireBoard =
@@ -909,10 +836,7 @@ fn r7_three_state_structs_manual_deserialize_matrix() {
         .expect("default SessionView JSON contains phase idle");
     session_stripped.replace_range(pstart..pstart + phase_pair.len(), "");
     let err = serde_json::from_str::<session::SessionView>(&session_stripped).unwrap_err();
-    assert!(
-        err.to_string().contains("missing field `phase`"),
-        "SessionView missing phase: {err}"
-    );
+    support::assert_contains(&err.to_string(), "missing field `phase`");
 
     let turn: session::SessionLifecycleEvent =
         serde_json::from_str(r#"{"kind":"turn_started","session_id":"s1","turn":3,"at_ms":123}"#)
@@ -1142,18 +1066,8 @@ fn r7_bare_rustc_synthetic_collision_spec_via_cli_deny_warnings() {
 
     let artifact = out_dir.join("r7_name_collision.rs");
     let src = std::fs::read_to_string(&artifact).expect("read generated collision rs");
-    assert!(
-        src.contains("pub enum R7CollideEventVisitor {"),
-        "spec enum keeps its declared name"
-    );
-    assert!(
-        src.contains("struct R7CollideEventVisitor0;"),
-        "colliding local visitor gets the CamelCase digit suffix"
-    );
-    assert!(
-        !src.contains("R7CollideEventVisitor_0"),
-        "underscore type suffix would trip non_camel_case_types"
-    );
+    contains_all!(&src; "pub enum R7CollideEventVisitor {", "struct R7CollideEventVisitor0;",);
+    support::assert_not_contains(&src, "R7CollideEventVisitor_0");
 
     bare_rustc_lib_deny_warnings(&artifact.canonicalize().expect("canon"), &dir)
         .expect("collision artifact lib must pass rustc -D warnings");
@@ -1237,14 +1151,8 @@ fn r7_bare_rustc_synthetic_heartbeat_conditional_kit_deny_warnings() {
 
     let artifact = out_dir.join("r7_heartbeat.rs");
     let src = std::fs::read_to_string(&artifact).expect("read generated heartbeat rs");
-    assert!(
-        !src.contains("dsl_r7_exact_int"),
-        "heartbeat must omit the conditional exact-int kit"
-    );
-    assert!(
-        src.contains("dsl_r7_pg_number_ok"),
-        "the PG predicate/wire scan kit is still emitted"
-    );
+    support::assert_not_contains(&src, "dsl_r7_exact_int");
+    support::assert_contains(&src, "dsl_r7_pg_number_ok");
 
     bare_rustc_lib_deny_warnings(&artifact.canonicalize().expect("canon"), &dir)
         .expect("heartbeat artifact lib must pass rustc -D warnings");
