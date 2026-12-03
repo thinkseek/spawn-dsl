@@ -20,9 +20,11 @@ jobs:
         include:
           - runner: ubuntu-24.04
             arch: x86_64
+            target: x86_64-unknown-linux-musl
             asset: spawn-dsl-linux-x86_64
           - runner: ubuntu-24.04-arm
             arch: aarch64
+            target: aarch64-unknown-linux-musl
             asset: spawn-dsl-linux-aarch64
     runs-on: ${{ matrix.runner }}
     steps:
@@ -30,15 +32,38 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.95.0
-      - name: Build release binary
-        run: cargo build --release --locked
-      - name: Package and smoke-test binary
+          targets: ${{ matrix.target }}
+      - name: Install musl build tools
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install --yes musl-tools
+      - name: Build static musl release binary
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      - name: Package and smoke-test static binary
         run: |
           set -eu
           mkdir -p dist
-          cp target/release/spawn-dsl "dist/${{ matrix.asset }}"
-          chmod 0755 "dist/${{ matrix.asset }}"
-          "dist/${{ matrix.asset }}" --help >/dev/null
+          bin="dist/${{ matrix.asset }}"
+          cp "target/${{ matrix.target }}/release/spawn-dsl" "$bin"
+          chmod 0755 "$bin"
+          file_output=$(file "$bin")
+          printf '%s\n' "$file_output"
+          printf '%s\n' "$file_output" | grep -Eq 'statically linked|static-pie'
+          if readelf -l "$bin" | grep -q ' INTERP '; then
+            echo "release binary has a dynamic ELF interpreter" >&2
+            exit 1
+          fi
+          if readelf -d "$bin" 2>/dev/null | grep -q 'NEEDED'; then
+            echo "release binary has dynamic library dependencies" >&2
+            exit 1
+          fi
+          ldd "$bin" 2>&1 || true
+          "$bin" --help >/dev/null
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
@@ -79,5 +104,5 @@ jobs:
               dist/spawn-dsl-linux-aarch64 \
               dist/SHA256SUMS \
               --title "$GITHUB_REF_NAME" \
-              --notes "Standalone spawn-dsl $GITHUB_REF_NAME release with native Linux x86_64 and aarch64 binaries. Verify downloads with SHA256SUMS."
+              --notes "Standalone spawn-dsl $GITHUB_REF_NAME release with statically linked musl Linux x86_64 and aarch64 binaries. Verify downloads with SHA256SUMS."
           fi
