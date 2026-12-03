@@ -15,7 +15,7 @@ Downstream consumers are expected to use **pinned GitHub Release binaries plus `
 3. Verify the binary against that release's generated checksum file, `SHA256SUMS`.
 4. Install the verified binary and invoke its CLI.
 
-Every release is built by GitHub Actions on native x86_64 and aarch64 Linux runners. `SHA256SUMS` is generated from the two actual release artifacts and checked with `sha256sum -c` before publication.
+Every release is built by GitHub Actions on native x86_64 and aarch64 Linux runners. From **v0.1.1** onward, both executables are statically linked against musl and have no glibc version requirement, so they run on Debian 10 / glibc 2.28 and older Linux environments. The v0.1.0 assets were dynamically linked against Ubuntu 24.04 glibc and should not be used on glibc 2.28 hosts. `SHA256SUMS` is generated from the two actual release artifacts and checked with `sha256sum -c` before publication.
 
 ## CLI
 
@@ -46,6 +46,17 @@ cargo build --release --locked
 
 The release executable is `target/release/spawn-dsl`.
 
+To reproduce the static musl release binary on a native architecture, install `musl-tools`, add the corresponding Rust target, and run:
+
+```sh
+rustup target add x86_64-unknown-linux-musl # or aarch64-unknown-linux-musl
+RUSTFLAGS="-C target-feature=+crt-static" \
+  cargo build --release --locked --target x86_64-unknown-linux-musl
+file target/x86_64-unknown-linux-musl/release/spawn-dsl
+```
+
+The CI release job additionally rejects an ELF interpreter or dynamic `NEEDED` entries and smoke-tests each native executable.
+
 Run the committed zero-drift and shell checks from any directory:
 
 ```sh
@@ -68,7 +79,7 @@ The upstream-shaped pipeline specs and files under `rsi/` and `scripts/rsi/` are
 For example, on Linux x86_64:
 
 ```sh
-VERSION=v0.1.0
+VERSION=v0.1.1
 BASE="https://github.com/thinkseek/spawn-dsl/releases/download/${VERSION}"
 curl -fLO "${BASE}/spawn-dsl-linux-x86_64"
 curl -fLO "${BASE}/SHA256SUMS"
@@ -88,15 +99,16 @@ sha256sum -c SHA256SUMS
 Releases are tag-driven. Maintainers create and push an annotated tag:
 
 ```sh
-git tag -a v0.1.0 -m "spawn-dsl v0.1.0"
+git tag -a v0.1.1 -m "spawn-dsl v0.1.1"
 git push origin main
 git push origin v0.1.0
 ```
 
 The release workflow then:
 
-- builds `spawn-dsl-linux-x86_64` on `ubuntu-24.04`;
-- builds `spawn-dsl-linux-aarch64` on `ubuntu-24.04-arm`;
+- builds `spawn-dsl-linux-x86_64` for `x86_64-unknown-linux-musl` on `ubuntu-24.04`;
+- builds `spawn-dsl-linux-aarch64` for `aarch64-unknown-linux-musl` on `ubuntu-24.04-arm`;
+- verifies static ELF linkage and executes each native binary's CLI smoke test;
 - downloads both artifacts into one release job;
 - writes and verifies unified `SHA256SUMS`;
 - creates or updates the GitHub Release for that tag and uploads both binaries plus the checksum file.
