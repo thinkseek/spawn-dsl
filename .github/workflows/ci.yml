@@ -21,5 +21,21 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Tests
-        run: cargo test --workspace --locked
+      - name: Tests (ADR-012 hardened environment)
+        run: |
+          set -euo pipefail
+          # ADR-012 rule4 (Cross-Repo CI & Test Hygiene Contract, locked
+          # 2026-12-04): run the full test matrix with a restrictive umask
+          # and a long (>=90 byte) TMPDIR so permission-bit assumptions and
+          # temp-path length hazards (e.g. AF_UNIX SUN_LEN overflow) fail in
+          # PR CI instead of drifting into release.
+          umask 0077
+          TMPDIR="${RUNNER_TEMP:-/tmp}/adr012-spawn-dsl-tmp"
+          while [ "${#TMPDIR}" -lt 92 ]; do
+            TMPDIR="${TMPDIR}x"
+          done
+          mkdir -p "$TMPDIR"
+          export TMPDIR
+          echo "ADR-012 hardened test env: umask=$(umask) TMPDIR=$TMPDIR (${#TMPDIR} bytes)"
+          test "${#TMPDIR}" -ge 90
+          cargo test --workspace --locked --no-fail-fast
